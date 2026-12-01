@@ -33,8 +33,8 @@
  * - Watches are one-shot and do not fire on subsequent mutations unless
  *   re-registered.
  * - Removing a non-existent watcher returns ZNOWATCHER.
- * - Asynchronous remove-watches entry points accept a cast
- *   `void_completion_t *` function pointer and invoke it upon completion.
+ * - Asynchronous remove-watches entry points accept a `void_completion_t`
+ *   callback and invoke it upon completion.
  * - Calling zoo_set_watcher on a handle initialized with a NULL
  *   watcher returns the internal non-NULL no-op watcher stub (which is safe to
  *   call), and calling zoo_set_watcher(zh, NULL) returns the previously
@@ -161,8 +161,7 @@ int main(int argc, char **argv)
     call("zoo_wget /w rmall", rc);
     call("zoo_aremove_all_watches /w",
          zoo_aremove_all_watches(zh, "/w", ZWATCHTYPE_DATA, 0,
-                                 (void_completion_t *)zkc_void_cb,
-                                 "rmall-cb"));
+                                 zkc_void_cb, "rmall-cb"));
     zkc_await("cb", 1, 10000);
     zkc_ev("check", "watch events after remove all: %d",
            zkc_await_none("watch", 500));

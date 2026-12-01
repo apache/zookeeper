@@ -39,105 +39,105 @@
 #define ZKS_CORE_SITE_TOTAL 110
 
 #define ZKS_CORE_SITES(X) \
-    X(ResolveNoPort, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 876, 876, "no port in %s") \
-    X(ResolveBadPort, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 885, 885, "invalid port in %s") \
-    X(ResolveWin32, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 983, 983, "Win32 message: %s\n") \
-    X(ResolveGai, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 985, 985, "getaddrinfo: %s\n") \
-    X(ResolveGaiErrno, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 987, 987, "getaddrinfo: %s\n") \
-    X(ResolveSkipFamily, ZOO_LOG_LEVEL_WARN, "resolve_hosts", 1016, 1017, "skipping unknown address family %x for %s") \
-    X(SetServersEmpty, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers", 1555, 1555, "New server list cannot be empty") \
-    X(ResolveDelayInvalid, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers_resolution_delay", 1580, 1580, "Resolution delay cannot be %d") \
-    X(ReconfigOld, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1614, 1616, "[OLD] count=%d capacity=%d next=%d hasnext=%d") \
-    X(ReconfigNew, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1617, 1619, "[NEW] count=%d capacity=%d next=%d hasnext=%d") \
-    X(ReconfigUseNew, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1628, 1628, "Using next from NEW=%s") \
-    X(ReconfigUseOld, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1635, 1635, "Using next from OLD=%s") \
-    X(ReconfigNone, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1639, 1639, "Failed to find either new or old") \
-    X(ChrootMismatch, ZOO_LOG_LEVEL_ERROR, "sub_string", 1733, 1734, "server path %s does not include chroot path %s") \
-    X(CleanupSessionState, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2105, 2106, "Calling a watcher for a ZOO_SESSION_EVENT and the state=%s") \
-    X(CleanupSessionConnecting, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2109, 2109, "Calling a watcher for a ZOO_SESSION_EVENT and the state=CONNECTING_STATE") \
-    X(CleanupPrevious, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2114, 2114, "Previous connection=%s delay=%d") \
-    X(AuthSchemeFailed, ZOO_LOG_LEVEL_ERROR, "auth_completion_func", 2173, 2174, "Authentication scheme %s failed. Connection closed.") \
-    X(AuthSchemeSucceeded, ZOO_LOG_LEVEL_INFO, "auth_completion_func", 2177, 2177, "Authentication scheme %s succeeded") \
-    X(SendAllAuth, ZOO_LOG_LEVEL_DEBUG, "send_auth_info", 2227, 2227, "Sending all auth info request to %s") \
-    X(SendLastAuth, ZOO_LOG_LEVEL_DEBUG, "send_last_auth_info", 2244, 2244, "Sending auth info request to %s") \
-    X(SendSetWatches, ZOO_LOG_LEVEL_DEBUG, "send_set_watches", 2293, 2293, "Sending set watches request to %s") \
-    X(SockHandshakeSend, ZOO_LOG_LEVEL_ERROR, "prime_connection", 2388, 2388, "Socket %s zk retcode=%d, errno=%d(%s): failed to send a handshake packet: %s") \
-    X(TcpNoDelay, ZOO_LOG_LEVEL_WARN, "zookeeper_set_sock_nodelay", 2567, 2568, "Unable to set TCP_NODELAY, latency may be effected") \
-    X(ZkConnect, ZOO_LOG_LEVEL_DEBUG, "zookeeper_connect", 2589, 2589, "[zk] connect()\n") \
-    X(DeadlineExceeded, ZOO_LOG_LEVEL_WARN, "zookeeper_interest", 2641, 2641, "Exceeded deadline by %dms") \
-    X(DelayingConnection, ZOO_LOG_LEVEL_WARN, "zookeeper_interest", 2671, 2671, "Delaying connection after exhaustively trying all servers [%s]") \
-    X(SockSocketFailed, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2684, 2684, "Socket %s zk retcode=%d, errno=%d(%s): socket() call failed") \
-    X(SockConnectFailed, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2708, 2708, "Socket %s zk retcode=%d, errno=%d(%s): connect() call failed") \
-    X(InitiatedConnection, ZOO_LOG_LEVEL_INFO, "zookeeper_interest", 2729, 2731, "Initiated connection to server %s") \
-    X(SockTimedOut, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2759, 2759, "Socket %s zk retcode=%d, errno=%d(%s): connection to %s timed out (exceeded timeout by %dms)") \
-    X(PingSendFailed, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2774, 2774, "failed to send PING request (zk retcode=%d)") \
-    X(RwServerFound, ZOO_LOG_LEVEL_INFO, "zookeeper_interest", 2794, 2796, "r/w server found at %s") \
-    X(TlsContextNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2867, 2867, "error creating ssl context") \
-    X(SockTlsContextNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2869, 2869, "Socket %s zk retcode=%d, errno=%d(%s): error creating ssl context") \
-    X(TlsCaFile, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2881, 2881, "Failed to load CA file %s") \
-    X(TlsDefaultVerifyPaths, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2888, 2888, "Call to SSL_CTX_set_default_verify_paths failed") \
-    X(TlsClientCertChain, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2898, 2898, "Failed to load client certificate chain from %s") \
-    X(TlsClientKey, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2907, 2907, "Failed to load client private key from %s") \
-    X(TlsCheckPrivateKey, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2915, 2915, "SSL_CTX_check_private_key failed") \
-    X(SockTlsConnectionNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2928, 2928, "Socket %s zk retcode=%d, errno=%d(%s): error creating ssl context") \
-    X(TlsConnectionNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2930, 2930, "error creating ssl context") \
-    X(SockTlsConnect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2959, 2959, "Socket %s zk retcode=%d, errno=%d(%s): error in ssl connect") \
-    X(TlsConnect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2961, 2961, "error in ssl connect") \
-    X(SockTlsConnectSelect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2968, 2968, "Socket %s zk retcode=%d, errno=%d(%s): error in ssl connect (after select)") \
-    X(TlsConnectSelect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2970, 2970, "error in ssl connect (after select)") \
-    X(SessionEstablished, ZOO_LOG_LEVEL_INFO, "finalize_session_establishment", 2990, 2994, "session establishment complete on server %s, sessionId=%#llx, negotiated timeout=%d %s") \
-    X(FinalizeSessionEvent, ZOO_LOG_LEVEL_DEBUG, "finalize_session_establishment", 3000, 3000, "Calling a watcher for a ZOO_SESSION_EVENT and the state=ZOO_CONNECTED_STATE") \
-    X(SaslQueued, ZOO_LOG_LEVEL_DEBUG, "queue_sasl_request", 3037, 3038, "SASL: Queued request len=%d rc=%d") \
-    X(SaslProcessed, ZOO_LOG_LEVEL_DEBUG, "process_sasl_response", 3065, 3066, "SASL: Processed response len=%d rc=%d") \
-    X(SockRefusedTls, ZOO_LOG_LEVEL_ERROR, "check_events", 3089, 3089, "Socket %s zk retcode=%d, errno=%d(%s): server refused to accept the client") \
-    X(SockRefused, ZOO_LOG_LEVEL_ERROR, "check_events", 3109, 3109, "Socket %s zk retcode=%d, errno=%d(%s): server refused to accept the client") \
-    X(InitiatedConnectionLate, ZOO_LOG_LEVEL_INFO, "check_events", 3116, 3116, "initiated connection to server %s") \
-    X(SockFlushFailed, ZOO_LOG_LEVEL_ERROR, "check_events", 3124, 3124, "Socket %s zk retcode=%d, errno=%d(%s): failed while flushing send queue") \
-    X(SockRecvFailed, ZOO_LOG_LEVEL_ERROR, "check_events", 3135, 3135, "Socket %s zk retcode=%d, errno=%d(%s): failed while receiving a server response") \
-    X(SockSessionExpired, ZOO_LOG_LEVEL_ERROR, "check_events", 3172, 3172, "Socket %s zk retcode=%d, errno=%d(%s): sessionId=%#llx has expired.") \
-    X(CompletionData, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3343, 3344, "Calling COMPLETION_DATA for xid=%#x failed=%d rc=%d") \
-    X(CompletionStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3356, 3357, "Calling COMPLETION_STAT for xid=%#x failed=%d rc=%d") \
-    X(CompletionStringList, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3368, 3369, "Calling COMPLETION_STRINGLIST for xid=%#x failed=%d rc=%d") \
-    X(CompletionStringListStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3380, 3381, "Calling COMPLETION_STRINGLIST_STAT for xid=%#x failed=%d rc=%d") \
-    X(CompletionString, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3392, 3393, "Calling COMPLETION_STRING for xid=%#x failed=%d, rc=%d") \
-    X(CompletionStringStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3408, 3409, "Calling COMPLETION_STRING_STAT for xid=%#x failed=%d, rc=%d") \
-    X(CompletionAclList, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3423, 3424, "Calling COMPLETION_ACLLIST for xid=%#x failed=%d rc=%d") \
-    X(CompletionVoid, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3435, 3436, "Calling COMPLETION_VOID for xid=%#x failed=%d rc=%d") \
-    X(CompletionMulti, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3441, 3442, "Calling COMPLETION_MULTI for xid=%#x failed=%d rc=%d") \
-    X(CompletionUnsupported, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3452, 3452, "Unsupported completion type=%d") \
-    X(CallingWatcher, ZOO_LOG_LEVEL_DEBUG, "process_completions", 3476, 3478, "Calling a watcher for node [%s], type = %d event=%s") \
-    X(ResponseLatency, ZOO_LOG_LEVEL_DEBUG, "checkResponseLatency", 3525, 3525, "The following server response has spent at least %dms sitting in the client socket recv buffer") \
-    X(PingResponse, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3559, 3559, "Got ping response in %d ms") \
-    X(ProcessingWatcherEvent, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3567, 3567, "Processing WATCHER_EVENT") \
-    X(ProcessingSetWatches, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3583, 3583, "Processing SET_WATCHES") \
-    X(ProcessingAuth, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3586, 3586, "Processing AUTH_XID") \
-    X(ClearedByClose, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3606, 3606, "Completion queue has been cleared by zookeeper_close()") \
-    X(UnexpectedResponse, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3614, 3614, "Processing unexpected or out-of-order response!") \
-    X(SockUnexpectedXid, ZOO_LOG_LEVEL_ERROR, "zookeeper_process", 3623, 3623, "Socket %s zk retcode=%d, errno=%d(%s): unexpected server response: expected %#x, but received %#x") \
-    X(QueueingAsync, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3638, 3638, "Queueing asynchronous response") \
-    X(CloseWaitTimeout, ZOO_LOG_LEVEL_WARN, "wait_for_session_to_be_closed", 3984, 3985, "Timed out (%dms) during waiting for server's reply after sending a close request, sessionId=%#llx\n") \
-    X(CloseWaitError, ZOO_LOG_LEVEL_WARN, "wait_for_session_to_be_closed", 3987, 3988, "System error (%d) happened while waiting for server's reply, sessionId=%#llx\n") \
-    X(Closing, ZOO_LOG_LEVEL_INFO, "zookeeper_close", 4030, 4031, "Closing zookeeper sessionId=%#llx to %s\n") \
-    X(CloseError, ZOO_LOG_LEVEL_DEBUG, "zookeeper_close", 4038, 4039, "Error during closing zookeeper session, sessionId=%#llx to %s (error: %d)\n") \
-    X(Freeing, ZOO_LOG_LEVEL_INFO, "zookeeper_close", 4053, 4053, "Freeing zookeeper resources for sessionId=%#llx\n") \
-    X(SendGetData, ZOO_LOG_LEVEL_DEBUG, "zoo_awget", 4202, 4203, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendGetConfig, ZOO_LOG_LEVEL_DEBUG, "zoo_awgetconfig", 4246, 4247, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendReconfig, ZOO_LOG_LEVEL_DEBUG, "zoo_areconfig", 4283, 4283, "Sending Reconfig request xid=%#x to %s") \
-    X(SendSetData, ZOO_LOG_LEVEL_DEBUG, "zoo_aset", 4327, 4328, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendCreate, ZOO_LOG_LEVEL_DEBUG, "zoo_acreate_ttl", 4454, 4455, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendCreate2, ZOO_LOG_LEVEL_DEBUG, "zoo_acreate2_ttl", 4521, 4522, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendDelete, ZOO_LOG_LEVEL_DEBUG, "zoo_adelete", 4561, 4562, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendExists, ZOO_LOG_LEVEL_DEBUG, "zoo_awexists", 4600, 4601, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendGetChildren, ZOO_LOG_LEVEL_DEBUG, "zoo_awget_children_", 4633, 4634, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendGetChildren2, ZOO_LOG_LEVEL_DEBUG, "zoo_awget_children2_", 4681, 4682, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendSync, ZOO_LOG_LEVEL_DEBUG, "zoo_async", 4724, 4725, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendGetAcl, ZOO_LOG_LEVEL_DEBUG, "zoo_aget_acl", 4754, 4755, "Sending request xid=%#x for path [%s] to %s") \
-    X(SendSetAcl, ZOO_LOG_LEVEL_DEBUG, "zoo_aset_acl", 4785, 4786, "Sending request xid=%#x for path [%s] to %s") \
-    X(MultiUnimplemented, ZOO_LOG_LEVEL_ERROR, "zoo_amulti", 4939, 4939, "Unimplemented sub-op type=%d in multi-op") \
-    X(SendMulti, ZOO_LOG_LEVEL_DEBUG, "zoo_amulti", 4972, 4973, "Sending multi request xid=%#x with %d subrequests to %s") \
-    X(SendRemoveWatches, ZOO_LOG_LEVEL_DEBUG, "aremove_watches", 5073, 5074, "Sending request xid=%#x for path [%s] to %s") \
-    X(SyncCompletion, ZOO_LOG_LEVEL_DEBUG, "process_sync_completion", 5425, 5426, "Processing sync_completion with type=%d xid=%#x rc=%d") \
-    X(SyncUnsupported, ZOO_LOG_LEVEL_DEBUG, "process_sync_completion", 5533, 5533, "Unsupported completion type=%d") \
+    X(ResolveNoPort, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 868, 868, "no port in %s") \
+    X(ResolveBadPort, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 877, 877, "invalid port in %s") \
+    X(ResolveWin32, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 975, 975, "Win32 message: %s\n") \
+    X(ResolveGai, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 977, 977, "getaddrinfo: %s\n") \
+    X(ResolveGaiErrno, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 979, 979, "getaddrinfo: %s\n") \
+    X(ResolveSkipFamily, ZOO_LOG_LEVEL_WARN, "resolve_hosts", 1008, 1009, "skipping unknown address family %x for %s") \
+    X(SetServersEmpty, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers", 1548, 1548, "New server list cannot be empty") \
+    X(ResolveDelayInvalid, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers_resolution_delay", 1573, 1573, "Resolution delay cannot be %d") \
+    X(ReconfigOld, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1607, 1609, "[OLD] count=%d capacity=%d next=%d hasnext=%d") \
+    X(ReconfigNew, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1610, 1612, "[NEW] count=%d capacity=%d next=%d hasnext=%d") \
+    X(ReconfigUseNew, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1621, 1621, "Using next from NEW=%s") \
+    X(ReconfigUseOld, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1628, 1628, "Using next from OLD=%s") \
+    X(ReconfigNone, ZOO_LOG_LEVEL_DEBUG, "get_next_server_in_reconfig", 1632, 1632, "Failed to find either new or old") \
+    X(ChrootMismatch, ZOO_LOG_LEVEL_ERROR, "sub_string", 1775, 1776, "server path %s does not include chroot path %s") \
+    X(CleanupSessionState, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2147, 2148, "Calling a watcher for a ZOO_SESSION_EVENT and the state=%s") \
+    X(CleanupSessionConnecting, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2151, 2151, "Calling a watcher for a ZOO_SESSION_EVENT and the state=CONNECTING_STATE") \
+    X(CleanupPrevious, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2156, 2156, "Previous connection=%s delay=%d") \
+    X(AuthSchemeFailed, ZOO_LOG_LEVEL_ERROR, "auth_completion_func", 2221, 2222, "Authentication scheme %s failed. Connection closed.") \
+    X(AuthSchemeSucceeded, ZOO_LOG_LEVEL_INFO, "auth_completion_func", 2225, 2225, "Authentication scheme %s succeeded") \
+    X(SendAllAuth, ZOO_LOG_LEVEL_DEBUG, "send_auth_info", 2352, 2352, "Sending all auth info request to %s") \
+    X(SendLastAuth, ZOO_LOG_LEVEL_DEBUG, "zoo_add_auth", 5567, 5568, "Sending auth info request to %s") \
+    X(SendSetWatches, ZOO_LOG_LEVEL_DEBUG, "send_set_watches", 2401, 2401, "Sending set watches request to %s") \
+    X(SockHandshakeSend, ZOO_LOG_LEVEL_ERROR, "prime_connection", 2496, 2496, "Socket %s zk retcode=%d, errno=%d(%s): failed to send a handshake packet: %s") \
+    X(TcpNoDelay, ZOO_LOG_LEVEL_WARN, "zookeeper_set_sock_nodelay", 2675, 2676, "Unable to set TCP_NODELAY, latency may be effected") \
+    X(ZkConnect, ZOO_LOG_LEVEL_DEBUG, "zookeeper_connect", 2697, 2697, "[zk] connect()\n") \
+    X(DeadlineExceeded, ZOO_LOG_LEVEL_WARN, "zookeeper_interest", 2749, 2749, "Exceeded deadline by %dms") \
+    X(DelayingConnection, ZOO_LOG_LEVEL_WARN, "zookeeper_interest", 2779, 2779, "Delaying connection after exhaustively trying all servers [%s]") \
+    X(SockSocketFailed, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2792, 2792, "Socket %s zk retcode=%d, errno=%d(%s): socket() call failed") \
+    X(SockConnectFailed, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2816, 2816, "Socket %s zk retcode=%d, errno=%d(%s): connect() call failed") \
+    X(InitiatedConnection, ZOO_LOG_LEVEL_INFO, "zookeeper_interest", 2837, 2839, "Initiated connection to server %s") \
+    X(SockTimedOut, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2867, 2867, "Socket %s zk retcode=%d, errno=%d(%s): connection to %s timed out (exceeded timeout by %dms)") \
+    X(PingSendFailed, ZOO_LOG_LEVEL_ERROR, "zookeeper_interest", 2882, 2882, "failed to send PING request (zk retcode=%d)") \
+    X(RwServerFound, ZOO_LOG_LEVEL_INFO, "zookeeper_interest", 2902, 2904, "r/w server found at %s") \
+    X(TlsContextNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2975, 2975, "error creating ssl context") \
+    X(SockTlsContextNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2977, 2977, "Socket %s zk retcode=%d, errno=%d(%s): error creating ssl context") \
+    X(TlsCaFile, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2989, 2989, "Failed to load CA file %s") \
+    X(TlsDefaultVerifyPaths, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 2996, 2996, "Call to SSL_CTX_set_default_verify_paths failed") \
+    X(TlsClientCertChain, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3006, 3006, "Failed to load client certificate chain from %s") \
+    X(TlsClientKey, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3015, 3015, "Failed to load client private key from %s") \
+    X(TlsCheckPrivateKey, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3023, 3023, "SSL_CTX_check_private_key failed") \
+    X(SockTlsConnectionNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3036, 3036, "Socket %s zk retcode=%d, errno=%d(%s): error creating ssl context") \
+    X(TlsConnectionNew, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3038, 3038, "error creating ssl context") \
+    X(SockTlsConnect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3067, 3067, "Socket %s zk retcode=%d, errno=%d(%s): error in ssl connect") \
+    X(TlsConnect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3069, 3069, "error in ssl connect") \
+    X(SockTlsConnectSelect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3076, 3076, "Socket %s zk retcode=%d, errno=%d(%s): error in ssl connect (after select)") \
+    X(TlsConnectSelect, ZOO_LOG_LEVEL_ERROR, "init_ssl_for_socket", 3078, 3078, "error in ssl connect (after select)") \
+    X(SessionEstablished, ZOO_LOG_LEVEL_INFO, "finalize_session_establishment", 3098, 3102, "session establishment complete on server %s, sessionId=%#llx, negotiated timeout=%d %s") \
+    X(FinalizeSessionEvent, ZOO_LOG_LEVEL_DEBUG, "finalize_session_establishment", 3108, 3108, "Calling a watcher for a ZOO_SESSION_EVENT and the state=ZOO_CONNECTED_STATE") \
+    X(SaslQueued, ZOO_LOG_LEVEL_DEBUG, "queue_sasl_request", 3145, 3146, "SASL: Queued request len=%d rc=%d") \
+    X(SaslProcessed, ZOO_LOG_LEVEL_DEBUG, "process_sasl_response", 3173, 3174, "SASL: Processed response len=%d rc=%d") \
+    X(SockRefusedTls, ZOO_LOG_LEVEL_ERROR, "check_events", 3197, 3197, "Socket %s zk retcode=%d, errno=%d(%s): server refused to accept the client") \
+    X(SockRefused, ZOO_LOG_LEVEL_ERROR, "check_events", 3217, 3217, "Socket %s zk retcode=%d, errno=%d(%s): server refused to accept the client") \
+    X(InitiatedConnectionLate, ZOO_LOG_LEVEL_INFO, "check_events", 3224, 3224, "initiated connection to server %s") \
+    X(SockFlushFailed, ZOO_LOG_LEVEL_ERROR, "check_events", 3232, 3232, "Socket %s zk retcode=%d, errno=%d(%s): failed while flushing send queue") \
+    X(SockRecvFailed, ZOO_LOG_LEVEL_ERROR, "check_events", 3243, 3243, "Socket %s zk retcode=%d, errno=%d(%s): failed while receiving a server response") \
+    X(SockSessionExpired, ZOO_LOG_LEVEL_ERROR, "check_events", 3280, 3280, "Socket %s zk retcode=%d, errno=%d(%s): sessionId=%#llx has expired.") \
+    X(CompletionData, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3495, 3496, "Calling COMPLETION_DATA for xid=%#x failed=%d rc=%d") \
+    X(CompletionStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3508, 3509, "Calling COMPLETION_STAT for xid=%#x failed=%d rc=%d") \
+    X(CompletionStringList, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3520, 3521, "Calling COMPLETION_STRINGLIST for xid=%#x failed=%d rc=%d") \
+    X(CompletionStringListStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3532, 3533, "Calling COMPLETION_STRINGLIST_STAT for xid=%#x failed=%d rc=%d") \
+    X(CompletionString, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3544, 3545, "Calling COMPLETION_STRING for xid=%#x failed=%d, rc=%d") \
+    X(CompletionStringStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3560, 3561, "Calling COMPLETION_STRING_STAT for xid=%#x failed=%d, rc=%d") \
+    X(CompletionAclList, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3575, 3576, "Calling COMPLETION_ACLLIST for xid=%#x failed=%d rc=%d") \
+    X(CompletionVoid, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3587, 3588, "Calling COMPLETION_VOID for xid=%#x failed=%d rc=%d") \
+    X(CompletionMulti, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3593, 3594, "Calling COMPLETION_MULTI for xid=%#x failed=%d rc=%d") \
+    X(CompletionUnsupported, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3604, 3604, "Unsupported completion type=%d") \
+    X(CallingWatcher, ZOO_LOG_LEVEL_DEBUG, "process_completions", 3628, 3630, "Calling a watcher for node [%s], type = %d event=%s") \
+    X(ResponseLatency, ZOO_LOG_LEVEL_DEBUG, "checkResponseLatency", 3677, 3677, "The following server response has spent at least %dms sitting in the client socket recv buffer") \
+    X(PingResponse, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3711, 3711, "Got ping response in %d ms") \
+    X(ProcessingWatcherEvent, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3719, 3719, "Processing WATCHER_EVENT") \
+    X(ProcessingSetWatches, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3735, 3735, "Processing SET_WATCHES") \
+    X(ProcessingAuth, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3738, 3738, "Processing AUTH_XID") \
+    X(ClearedByClose, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3758, 3758, "Completion queue has been cleared by zookeeper_close()") \
+    X(UnexpectedResponse, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3766, 3766, "Processing unexpected or out-of-order response!") \
+    X(SockUnexpectedXid, ZOO_LOG_LEVEL_ERROR, "zookeeper_process", 3775, 3775, "Socket %s zk retcode=%d, errno=%d(%s): unexpected server response: expected %#x, but received %#x") \
+    X(QueueingAsync, ZOO_LOG_LEVEL_DEBUG, "zookeeper_process", 3790, 3790, "Queueing asynchronous response") \
+    X(CloseWaitTimeout, ZOO_LOG_LEVEL_WARN, "wait_for_session_to_be_closed", 4140, 4141, "Timed out (%dms) during waiting for server's reply after sending a close request, sessionId=%#llx\n") \
+    X(CloseWaitError, ZOO_LOG_LEVEL_WARN, "wait_for_session_to_be_closed", 4143, 4144, "System error (%d) happened while waiting for server's reply, sessionId=%#llx\n") \
+    X(Closing, ZOO_LOG_LEVEL_INFO, "zookeeper_close", 4186, 4187, "Closing zookeeper sessionId=%#llx to %s\n") \
+    X(CloseError, ZOO_LOG_LEVEL_DEBUG, "zookeeper_close", 4194, 4195, "Error during closing zookeeper session, sessionId=%#llx to %s (error: %d)\n") \
+    X(Freeing, ZOO_LOG_LEVEL_INFO, "zookeeper_close", 4209, 4209, "Freeing zookeeper resources for sessionId=%#llx\n") \
+    X(SendGetData, ZOO_LOG_LEVEL_DEBUG, "zoo_awget", 4362, 4363, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendGetConfig, ZOO_LOG_LEVEL_DEBUG, "zoo_awgetconfig", 4409, 4410, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendReconfig, ZOO_LOG_LEVEL_DEBUG, "zoo_areconfig", 4446, 4446, "Sending Reconfig request xid=%#x to %s") \
+    X(SendSetData, ZOO_LOG_LEVEL_DEBUG, "zoo_aset", 4490, 4491, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendCreate, ZOO_LOG_LEVEL_DEBUG, "zoo_acreate_ttl", 4617, 4618, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendCreate2, ZOO_LOG_LEVEL_DEBUG, "zoo_acreate2_ttl", 4684, 4685, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendDelete, ZOO_LOG_LEVEL_DEBUG, "zoo_adelete", 4724, 4725, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendExists, ZOO_LOG_LEVEL_DEBUG, "zoo_awexists", 4763, 4764, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendGetChildren, ZOO_LOG_LEVEL_DEBUG, "zoo_awget_children_", 4796, 4797, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendGetChildren2, ZOO_LOG_LEVEL_DEBUG, "zoo_awget_children2_", 4844, 4845, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendSync, ZOO_LOG_LEVEL_DEBUG, "zoo_async", 4887, 4888, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendGetAcl, ZOO_LOG_LEVEL_DEBUG, "zoo_aget_acl", 4917, 4918, "Sending request xid=%#x for path [%s] to %s") \
+    X(SendSetAcl, ZOO_LOG_LEVEL_DEBUG, "zoo_aset_acl", 4948, 4949, "Sending request xid=%#x for path [%s] to %s") \
+    X(MultiUnimplemented, ZOO_LOG_LEVEL_ERROR, "zoo_amulti", 5124, 5124, "Unimplemented sub-op type=%d in multi-op") \
+    X(SendMulti, ZOO_LOG_LEVEL_DEBUG, "zoo_amulti", 5157, 5158, "Sending multi request xid=%#x with %d subrequests to %s") \
+    X(SendRemoveWatches, ZOO_LOG_LEVEL_DEBUG, "aremove_watches", 5269, 5270, "Sending request xid=%#x for path [%s] to %s") \
+    X(SyncCompletion, ZOO_LOG_LEVEL_DEBUG, "process_sync_completion", 5647, 5648, "Processing sync_completion with type=%d xid=%#x rc=%d") \
+    X(SyncUnsupported, ZOO_LOG_LEVEL_DEBUG, "process_sync_completion", 5763, 5763, "Unsupported completion type=%d") \
     X(SaslFailed, ZOO_LOG_LEVEL_ERROR, "_zsasl_fail", 151, 151, "SASL authentication failed. rc=%d") \
     X(SaslGetsockname, ZOO_LOG_LEVEL_ERROR, "zoo_sasl_connect", 224, 224, "getsockname") \
     X(SaslGetpeername, ZOO_LOG_LEVEL_ERROR, "zoo_sasl_connect", 236, 236, "getpeername") \
@@ -151,24 +151,24 @@
     X(PipeFailed, ZOO_LOG_LEVEL_ERROR, "adaptor_init", 245, 245, "Can't make a pipe %d")
 
 #define ZKS_C_SITES(X) \
-    X(ZKS_SITE_INIT_INITIATING, ZOO_LOG_LEVEL_INFO, "zookeeper_init_internal", 1393, 1402, "Initiating client connection, host=%s sessionTimeout=%d watcher=%p sessionId=%#llx sessionPasswd=%s context=%p flags=%d") \
+    X(ZKS_SITE_INIT_INITIATING, ZOO_LOG_LEVEL_INFO, "zookeeper_init_internal", 1386, 1395, "Initiating client connection, host=%s sessionTimeout=%d watcher=%p sessionId=%#llx sessionPasswd=%s context=%p flags=%d") \
     X(ZKS_SITE_STARTING_THREADS, ZOO_LOG_LEVEL_DEBUG, "start_threads", 221, 221, "starting threads...") \
     X(ZKS_SITE_IO_THREAD_STARTED, ZOO_LOG_LEVEL_DEBUG, "do_io", 380, 380, "started IO thread") \
     X(ZKS_SITE_IO_THREAD_TERMINATED, ZOO_LOG_LEVEL_DEBUG, "do_io", 477, 477, "IO thread terminated") \
     X(ZKS_SITE_COMPLETION_THREAD_STARTED, ZOO_LOG_LEVEL_DEBUG, "do_completion", 492, 492, "started completion thread") \
     X(ZKS_SITE_COMPLETION_THREAD_TERMINATED, ZOO_LOG_LEVEL_DEBUG, "do_completion", 514, 514, "completion thread terminated") \
-    X(ZKS_SITE_SERVERS_EMPTY, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers", 1555, 1555, "New server list cannot be empty") \
-    X(ZKS_SITE_RESOLUTION_DELAY, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers_resolution_delay", 1580, 1580, "Resolution delay cannot be %d") \
-    X(ZKS_SITE_ENV_VERSION, ZOO_LOG_LEVEL_INFO, "log_env", 1289, 1289, "Client environment:zookeeper.version=%s") \
-    X(ZKS_SITE_ENV_HOST_NAME, ZOO_LOG_LEVEL_INFO, "log_env", 1293, 1293, "Client environment:host.name=%s") \
-    X(ZKS_SITE_ENV_OS_NAME, ZOO_LOG_LEVEL_INFO, "log_env", 1300, 1300, "Client environment:os.name=%s") \
-    X(ZKS_SITE_ENV_OS_ARCH, ZOO_LOG_LEVEL_INFO, "log_env", 1301, 1301, "Client environment:os.arch=%s") \
-    X(ZKS_SITE_ENV_OS_VERSION, ZOO_LOG_LEVEL_INFO, "log_env", 1302, 1302, "Client environment:os.version=%s") \
-    X(ZKS_SITE_ENV_USER_NAME, ZOO_LOG_LEVEL_INFO, "log_env", 1310, 1310, "Client environment:user.name=%s") \
-    X(ZKS_SITE_ENV_USER_HOME, ZOO_LOG_LEVEL_INFO, "log_env", 1318, 1318, "Client environment:user.home=%s") \
-    X(ZKS_SITE_ENV_USER_HOME_NA, ZOO_LOG_LEVEL_INFO, "log_env", 1320, 1320, "Client environment:user.home=<NA>") \
-    X(ZKS_SITE_ENV_USER_DIR_TOOLONG, ZOO_LOG_LEVEL_INFO, "log_env", 1328, 1328, "Client environment:user.dir=<toolong>") \
-    X(ZKS_SITE_ENV_USER_DIR, ZOO_LOG_LEVEL_INFO, "log_env", 1330, 1330, "Client environment:user.dir=%s") \
+    X(ZKS_SITE_SERVERS_EMPTY, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers", 1548, 1548, "New server list cannot be empty") \
+    X(ZKS_SITE_RESOLUTION_DELAY, ZOO_LOG_LEVEL_ERROR, "zoo_set_servers_resolution_delay", 1573, 1573, "Resolution delay cannot be %d") \
+    X(ZKS_SITE_ENV_VERSION, ZOO_LOG_LEVEL_INFO, "log_env", 1281, 1281, "Client environment:zookeeper.version=%s") \
+    X(ZKS_SITE_ENV_HOST_NAME, ZOO_LOG_LEVEL_INFO, "log_env", 1285, 1285, "Client environment:host.name=%s") \
+    X(ZKS_SITE_ENV_OS_NAME, ZOO_LOG_LEVEL_INFO, "log_env", 1292, 1292, "Client environment:os.name=%s") \
+    X(ZKS_SITE_ENV_OS_ARCH, ZOO_LOG_LEVEL_INFO, "log_env", 1293, 1293, "Client environment:os.arch=%s") \
+    X(ZKS_SITE_ENV_OS_VERSION, ZOO_LOG_LEVEL_INFO, "log_env", 1294, 1294, "Client environment:os.version=%s") \
+    X(ZKS_SITE_ENV_USER_NAME, ZOO_LOG_LEVEL_INFO, "log_env", 1302, 1302, "Client environment:user.name=%s") \
+    X(ZKS_SITE_ENV_USER_HOME, ZOO_LOG_LEVEL_INFO, "log_env", 1310, 1310, "Client environment:user.home=%s") \
+    X(ZKS_SITE_ENV_USER_HOME_NA, ZOO_LOG_LEVEL_INFO, "log_env", 1312, 1312, "Client environment:user.home=<NA>") \
+    X(ZKS_SITE_ENV_USER_DIR_TOOLONG, ZOO_LOG_LEVEL_INFO, "log_env", 1320, 1320, "Client environment:user.dir=<toolong>") \
+    X(ZKS_SITE_ENV_USER_DIR, ZOO_LOG_LEVEL_INFO, "log_env", 1322, 1322, "Client environment:user.dir=%s") \
     X(ZKS_SITE_SASL_GETNAMEINFO, ZOO_LOG_LEVEL_ERROR, "_zsasl_getipport", 185, 185, "getnameinfo: %s\n") \
     X(ZKS_SITE_SASL_HOST, ZOO_LOG_LEVEL_DEBUG, "zoo_sasl_connect", 246, 247, "Zookeeper Host: %s %s") \
     X(ZKS_SITE_SASL_NEW, ZOO_LOG_LEVEL_ERROR, "zoo_sasl_connect", 260, 262, "allocating SASL connection state: %s") \

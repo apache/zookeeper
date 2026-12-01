@@ -765,9 +765,10 @@ impl Conn {
                     .filter(|c| c.server == self.index)
                     .count();
                 format!(
-                    "Zookeeper version: 3.10.0-fake\nLatency min/avg/max: 0/0.0/0\n\
+                    "Zookeeper version: {}-fake\nLatency min/avg/max: 0/0.0/0\n\
                      Received: {}\nSent: {}\nConnections: {conns}\nOutstanding: 0\n\
                      Zxid: 0x{:x}\nMode: {}\nNode count: {}\n",
+                    env!("CARGO_PKG_VERSION"),
                     st.transcript.len(),
                     st.transcript.len(),
                     st.model.zxid(),

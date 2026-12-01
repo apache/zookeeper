@@ -25,8 +25,9 @@
  *   empty or malformed PEM file and SSL_CERT_DIR at an empty directory succeeds
  *   with zero default trust anchors, so server certificate
  *   verification is governed solely by the explicit CA file in the cert string.
- *   Using the server's CA (testSSL server.crt) succeeds, whereas an unrelated
- *   CA (zk-driver ca.pem) fails the handshake with "error in ssl connect".
+ *   Using the gencerts root CA (testSSL root.crt) succeeds, whereas an
+ *   unrelated CA (zk-driver ca.pem) fails the handshake with
+ *   "error in ssl connect".
  * - Client certificates are loaded only when both cert and key
  *   tokens are present after strtok(..., ",") tokenization (where empty tokens
  *   collapse and any fifth token is ignored). Because the server is configured
@@ -205,7 +206,7 @@ int main(int argc, char **argv)
 
     setenv("SSL_CERT_FILE", empty, 1);
     snprintf(cs, sizeof(cs),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     live("empty-file", cs, 0);
     snprintf(cs, sizeof(cs),
              "%s/ca.pem,%s/client.crt,%s/clientkey.pem,password", f, c, c);
@@ -213,7 +214,7 @@ int main(int argc, char **argv)
 
     setenv("SSL_CERT_FILE", junk, 1);
     snprintf(cs, sizeof(cs),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     live("junk-file", cs, 0);
     snprintf(cs, sizeof(cs),
              "%s/ca.pem,%s/client.crt,%s/clientkey.pem,password", f, c, c);
@@ -221,16 +222,16 @@ int main(int argc, char **argv)
 
     /* Certificate string token shifts against a live TLS server. */
     snprintf(cs, sizeof(cs),
-             "%s/server.crt,,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     live("collapse", cs, 0);
-    snprintf(cs, sizeof(cs), "%s/server.crt,%s/client.crt,%s/clientkey.pem", c,
+    snprintf(cs, sizeof(cs), "%s/root.crt,%s/client.crt,%s/clientkey.pem", c,
              c, c);
     live("no-passwd", cs, 1);
     snprintf(cs, sizeof(cs),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password,extra", c,
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password,extra", c,
              c, c);
     live("five-fields", cs, 0);
-    snprintf(cs, sizeof(cs), "%s/server.crt,,,", c);
+    snprintf(cs, sizeof(cs), "%s/root.crt,,,", c);
     live("ca-only", cs, 0);
     return zkc_finish();
 }

@@ -21,7 +21,7 @@
 # config plain: the headers without HAVE_OPENSSL_H and HAVE_CYRUS_SASL_H.
 # config tls-sasl: -DHAVE_OPENSSL_H -DHAVE_CYRUS_SASL_H -I/opt/homebrew/opt/openssl@3/include -I/opt/homebrew/opt/cyrus-sasl/include. It lists only the facts that are new or differ.
 # fact: sizeof, alignof, offsetof (bytes) or signed (1 for a signed enum).
-# Headers at commit 61b55ff351f70d5b61ecb4b2a6e53a553e3be7d3.
+# Headers at commit d3459c228140e2e65bb8d6100c6ce81176377a44.
 config	fact	type	member	value
 plain	sizeof	enum ZOO_ERRORS	-	4
 plain	alignof	enum ZOO_ERRORS	-	4

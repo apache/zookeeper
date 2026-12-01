@@ -69,7 +69,7 @@ int main(int argc, char **argv)
     }
     c = zkt_certs();
     snprintf(cert, sizeof(cert),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     zh = zkt_init(zkt_host(0), cert, 30000, NULL, "tls", 0);
     if (zh == NULL) {
         zkc_fail("zookeeper_init_ssl failed");

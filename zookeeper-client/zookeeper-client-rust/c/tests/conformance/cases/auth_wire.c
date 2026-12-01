@@ -209,7 +209,7 @@ static void aexists(zhandle_t *zh, const char *label, int watch)
 /*
  * ZOOKEEPER-800: handle_error resets zh->state to 0 until the next
  * zookeeper_interest call transitions it to ZOO_CONNECTING_STATE
- * (zookeeper.c:2116-2118). In st builds, the session watcher is invoked
+ * (zookeeper.c:2158-2160). In st builds, the session watcher is invoked
  * immediately inside handle_error while state is still 0.
  */
 static void state_zero_gap(zhandle_t *zh)

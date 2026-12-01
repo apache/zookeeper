@@ -22,3 +22,9 @@
 testDeserializeString
 testLastZxid
 testServersResolutionDelay
+testChrootServerPathMapping
+
+# This test closes its handle and then lets the `watchCtx` destructor close the
+# same handle again. The drop-in detects the second close and aborts. The
+# conformance `watch` case covers the same removal behavior.
+testAsyncRemoveWatchers

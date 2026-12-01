@@ -106,6 +106,11 @@ const ZOOKEEPER_C_EXTRACTS: &[Extract] = &[
         end: End::Function,
     },
     Extract {
+        name: "prepend_chroot",
+        start: "static char* prepend_chroot(zhandle_t *zh, const char* client_path, int mode) {",
+        end: End::Function,
+    },
+    Extract {
         name: "prepend_string",
         start: "static char* prepend_string(zhandle_t *zh, const char* client_path) {",
         end: End::Function,

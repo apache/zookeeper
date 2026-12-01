@@ -730,7 +730,7 @@ fn make_corpus(plan: &Plan, tools: &CorpusTools, job: &Job) -> Result<(), String
     if !out.join("_keys/leaf.pem").is_file() {
         return Err(job.failure("gencorpus.sh made no _keys/leaf.pem"));
     }
-    for case in ["tc01b-gencerts", "tc02-gencerts"] {
+    for case in ["tc01b-gencerts", "tc02-gencerts", "tc02b-gencerts"] {
         if !out.join(case).join("verdict.txt").is_file() {
             return Err(job.failure(&format!(
                 "gencorpus.sh made no {case} case from the real gencerts.sh"

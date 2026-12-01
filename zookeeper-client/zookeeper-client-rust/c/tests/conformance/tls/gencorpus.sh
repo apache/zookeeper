@@ -1389,8 +1389,10 @@ MIIB!!!!notbase64
 -----END CERTIFICATE-----"
 
 # ---------------------------------------------------------------------
-# Upstream `ssl/gencerts.sh` topologies (v3 leaf without SKID/AKID, which
-# OpenSSL 3.2+ classifies as self-issued when subject DN equals issuer DN).
+# Upstream `ssl/gencerts.sh` topologies. The synthetic cases model older
+# versions, which made a v3 leaf without SKID/AKID. OpenSSL 3.2+ classifies
+# that leaf as self-issued when its subject DN equals its issuer DN. The live
+# cases run the current script, whose root is a CA that is valid for 30 days.
 # ---------------------------------------------------------------------
 mk gLm3 leaf "$GDN" gR bare skid=none noakid
 begin tc01c-m3 TC-01a ACCEPT
@@ -1415,7 +1417,12 @@ if command -v keytool >/dev/null 2>&1; then
   begin tc02-gencerts TC-02 REJECT
   ca groot
   chain gsrv
-  end "real gencerts.sh: root.crt as CA file ($VERSION)"
+  end "real gencerts.sh: root.crt as CA file after the root expires ($VERSION)"
+  begin tc02b-gencerts TC-02 ACCEPT
+  at $(($(date +%s) + 3600))
+  ca groot
+  chain gsrv
+  end "real gencerts.sh: root.crt as CA file inside the root validity ($VERSION)"
 else
   echo "keytool not found: skipping live gencerts.sh corpus cases" >&2
 fi

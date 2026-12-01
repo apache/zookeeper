@@ -442,8 +442,7 @@ int zkcs_remove_watches(zhandle_t *zh, const char *path,
     }
     return zkcs_wait(zh, r,
                      zoo_aremove_watches(zh, path, wtype, watcher, ctx, local,
-                                         (void_completion_t *)zkcs_void_done,
-                                         r),
+                                         zkcs_void_done, r),
                      "remove_watches");
 #endif
 }
@@ -464,8 +463,7 @@ int zkcs_remove_all_watches(zhandle_t *zh, const char *path,
     }
     return zkcs_wait(zh, r,
                      zoo_aremove_all_watches(zh, path, wtype, local,
-                                             (void_completion_t *)zkcs_void_done,
-                                             r),
+                                             zkcs_void_done, r),
                      "remove_all_watches");
 #endif
 }

@@ -348,10 +348,10 @@ dev/test-server.sh stop 22720 /tmp/zk-server
 Requires a server configured with `secureClientPort`, Netty connection factory (`NettyServerCnxnFactory`), and key store definitions configured via `ZK_TEST_SERVER_PROPS`. Certificates are generated using `ssl/gencerts.sh`:
 
 ```sh
-cli_mt -s "server.crt,client.crt,clientkey.pem,password" -h localhost:22721 -c "ls /"
+cli_mt -s "root.crt,client.crt,clientkey.pem,password" -h localhost:22721 -c "ls /"
 ```
 
-Both C client cores validate server certificates using chain-only trust validation. Certificate generation via OpenSSL 3.2+ produces v3 certificates with authority key identifiers that require appropriate trust anchor configuration matching OpenSSL 3.1 legacy conventions.
+Both C client cores validate the server certificate chain against the CA file in the certificate string. Here that is the `gencerts.sh` root CA, `root.crt`.
 
 ### SASL Authentication Session Testing
 

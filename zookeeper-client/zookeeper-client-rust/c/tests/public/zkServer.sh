@@ -24,9 +24,9 @@
 # - Terminates only the server instance recorded in its own state directory,
 #   never killing arbitrary processes via `/tmp/zk.pid` or port scans.
 # - Isolates all runtime state under `ZKTEST_SERVER_DIR` rather than `/tmp`.
-# - Configures TLS on `ZKTEST_SSL_PORT` using certificates in `ZKTEST_CERT_DIR`,
-#   invoking `gencerts.sh` only when `server.jks` is absent so callers may
-#   supply pre-generated key material.
+# - Configures TLS on `ZKTEST_SSL_PORT` using certificates in `ZKTEST_CERT_DIR`.
+#   It invokes `gencerts.sh` when the directory has no current certificate set,
+#   so callers can supply pre-generated key material.
 # - Blocks until the server responds to readiness probes across plain, TLS,
 #   read-only, and SASL-enforced modes.
 #
@@ -48,11 +48,6 @@
 #   ZKTEST_CERT_DIR      certificate directory containing `server.jks`,
 #                        `servertrust.jks`, and client PEM files (default: /tmp/certs)
 #   CLIENT_AUTH          `ssl.clientAuth` mode: need, want, or none (default: need)
-#
-# Note: `testSSL` requires a CA certificate chain whose leaf omits the Authority
-# Key Identifier (AKID) extension. Because OpenSSL 3.2+ unconditionally adds
-# AKID, pre-generate certificates in `ZKTEST_CERT_DIR` using LibreSSL or
-# OpenSSL 3.1 or earlier (`zookeeper-client-c/ssl/gencerts.sh`).
 
 set -euo pipefail
 
@@ -110,12 +105,18 @@ base_props() {
   fi
 }
 
-# Generates test certificates via `gencerts.sh` if `CERT_DIR/server.jks` is
-# absent. Existing keystores are preserved. If certificate generation fails,
-# TLS is disabled so non-TLS test cases can still proceed.
+# Generates test certificates via `gencerts.sh` when `CERT_DIR` has no current
+# set. A set is current when `server.jks` exists and the `root.crt` subject is
+# the `gencerts.sh` test CA. Sets from older `gencerts.sh` versions do not
+# verify in the legacy `testSSL` case. If certificate generation fails, TLS is
+# disabled so non-TLS test cases can still proceed.
 ensure_certs() {
   [[ $SSL_PORT != 0 ]] || return 0
-  [[ -f $CERT_DIR/server.jks ]] && return 0
+  if [[ -f $CERT_DIR/server.jks && -f $CERT_DIR/root.crt ]] &&
+    openssl x509 -in "$CERT_DIR/root.crt" -noout -subject 2>/dev/null |
+    grep -q 'ZooKeeper Test CA'; then
+    return 0
+  fi
   mkdir -p "$CERT_DIR"
   cp "$CDIR/ssl/gencerts.sh" "$CERT_DIR/"
   if ! (cd "$CERT_DIR" && ./gencerts.sh tests.zookeeper.apache.org \

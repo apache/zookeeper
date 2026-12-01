@@ -38,7 +38,7 @@
  * forwards all frames; `budget == 0` holds non-ping frames; `budget == N`
  * forwards at most `N` non-ping frames). Ping responses (`xid == -2`) always
  * bypass the hold—even out of order behind held response frames—so prolonged
- * holds do not trigger a `2T/3` client receive timeout (`zookeeper.c:2745-2762`;
+ * holds do not trigger a `2T/3` client receive timeout (`zookeeper.c:2853-2870`;
  * both cores accept out-of-order ping responses via `xid == -2` routing). Held
  * frames remain buffered until released or discarded by a proxy reset, and the
  * configured budget persists across reconnections.

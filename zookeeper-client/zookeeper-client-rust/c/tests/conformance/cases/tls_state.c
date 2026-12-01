@@ -110,7 +110,7 @@ int main(int argc, char **argv)
     }
     c = zkt_certs();
     snprintf(cert, sizeof(cert),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     run_path(ZKCONF_CONNECT_EINPROGRESS, "einprogress", cert);
     run_path(ZKCONF_CONNECT_IMMEDIATE, "immediate", cert);
     zkt_connect_mode(ZKCONF_CONNECT_PASS);

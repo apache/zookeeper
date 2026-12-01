@@ -61,12 +61,6 @@ static int zks_create_null_handle(int mode, int64_t ttl)
     return s != ZKRS_OK ? zks_funnel(s) : ZBADARGUMENTS;
 }
 
-/*
- * Compile time assertion verifying void_completion_t pointer size compatibility
- * for legacy function pointer passing conventions.
- */
-typedef char zks_fn_size_ok[sizeof(void_completion_t) == sizeof(void_completion_t *) ? 1 : -1];
-
 ZKS_HIDDEN struct zks_req *zks_req_new(unsigned kind, unsigned mode, zks_fn fn, const void *data)
 {
     struct zks_req *r = malloc(sizeof *r);
@@ -448,18 +442,13 @@ ZKS_HIDDEN int zks_aremove_watches(zhandle_t *zh, const char *path, ZooWatcherTy
 
 int zoo_aremove_watches(zhandle_t *zh, const char *path, ZooWatcherType wtype,
                         watcher_fn watcher, void *watcherCtx, int local,
-                        void_completion_t *completion, const void *data)
+                        void_completion_t completion, const void *data)
 {
-    void_completion_t fn;
-    /* Unpack completion callback pointer passed by value. */
-    memcpy(&fn, &completion, sizeof fn);
-    return zks_aremove_watches(zh, path, wtype, watcher, watcherCtx, local, fn, data, 0, 0);
+    return zks_aremove_watches(zh, path, wtype, watcher, watcherCtx, local, completion, data, 0, 0);
 }
 
 int zoo_aremove_all_watches(zhandle_t *zh, const char *path, ZooWatcherType wtype, int local,
-                            void_completion_t *completion, const void *data)
+                            void_completion_t completion, const void *data)
 {
-    void_completion_t fn;
-    memcpy(&fn, &completion, sizeof fn);
-    return zks_aremove_watches(zh, path, wtype, NULL, NULL, local, fn, data, 1, 0);
+    return zks_aremove_watches(zh, path, wtype, NULL, NULL, local, completion, data, 1, 0);
 }

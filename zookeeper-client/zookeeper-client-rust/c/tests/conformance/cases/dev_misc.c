@@ -398,7 +398,7 @@ static int child_main(void)
         memcpy(ref, canary, sizeof(ref));
         zoo_wexists(zh, "/", quiet_watcher, NULL, &st);
         rc = zoo_aremove_watches(zh, "/", ZWATCHTYPE_ANY, quiet_watcher, NULL,
-                                 1, (void_completion_t *)mark_void,
+                                 1, mark_void,
                                  g_sel == 41 ? (void *)canary : NULL);
         zkc_sleep_ms(300);
         barrier(zh);

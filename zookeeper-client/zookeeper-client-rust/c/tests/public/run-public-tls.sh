@@ -23,9 +23,7 @@
 # Usage: run-public-tls.sh --legacy DIR --rust DIR --workdir DIR BINARY
 #
 # `BINARY` must be `zktest-public-mt` compiled with `HAVE_OPENSSL_H`,
-# `ZKTEST_SSL_PORT`, and a `ZKTEST_CERT_DIR` populated by `gencerts.sh`. Because
-# `testSSL` requires a leaf certificate without an Authority Key Identifier
-# (AKID), generate certificates with LibreSSL or OpenSSL 3.1 or earlier. Port
+# `ZKTEST_SSL_PORT`, and a `ZKTEST_CERT_DIR` populated by `gencerts.sh`. Port
 # environment variables follow `run-public.sh`, which manages server teardown
 # after each test invocation. Pointer addresses and 4+ digit integers are
 # normalized prior to diffing log lines.

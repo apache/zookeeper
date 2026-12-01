@@ -27,7 +27,7 @@
  *   anchors from prior attempts.
  * - Initial connection attempts with a mismatched CA bundle (the zk-driver CA)
  *   fail TLS verification with "error in ssl connect"; overwriting the CA path
- *   with the server's issuing CA (testSSL server.crt) allows subsequent retry
+ *   with the gencerts root CA (testSSL root.crt) allows subsequent retry
  *   attempts on the same handle to connect and create an ephemeral node.
  * - Replacing the CA file with the mismatched CA again and restarting the
  *   server causes reconnect attempts to fail until the valid CA bundle is
@@ -113,7 +113,7 @@ int main(int argc, char **argv)
         return zkc_finish();
     }
     snprintf(ca, sizeof(ca), "%s.ca.pem", zkt_out());
-    snprintf(good, sizeof(good), "%s/server.crt", zkt_certs());
+    snprintf(good, sizeof(good), "%s/root.crt", zkt_certs());
     snprintf(bad, sizeof(bad), "%s/ca.pem", zkt_fix());
     snprintf(cs, sizeof(cs), "%s,,,", ca);
     if (copy_file(bad, ca) != 0) {

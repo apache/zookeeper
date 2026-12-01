@@ -157,7 +157,7 @@ int main(int argc, char **argv)
     zoo_deterministic_conn_order(1);
     c = zkt_certs();
     snprintf(cert, sizeof(cert),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     snprintf(hosts, sizeof(hosts), "%s,%s", zkc_dead(), zkt_host(0));
     zkt_log_reset();
     g_zh = zkt_init(hosts, cert, T_MS, NULL, "refused", 0);

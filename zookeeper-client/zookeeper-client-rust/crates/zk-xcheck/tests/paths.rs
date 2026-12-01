@@ -330,6 +330,7 @@ fn extract_manifest_is_complete() {
             "get_next_server_in_reconfig",
             "zoo_cycle_next_server",
             "free_duplicate_path",
+            "prepend_chroot",
             "prepend_string",
             "sub_string",
             "isValidPath",

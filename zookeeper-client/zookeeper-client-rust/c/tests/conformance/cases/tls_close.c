@@ -250,7 +250,7 @@ int main(int argc, char **argv)
     }
     c = zkt_certs();
     snprintf(g_cert, sizeof(g_cert),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     g_px = zkt_proxy_start(zkt_host(0));
     if (g_px == NULL) {
         return zkc_finish();

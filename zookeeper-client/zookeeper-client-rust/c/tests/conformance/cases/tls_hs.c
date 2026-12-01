@@ -248,7 +248,7 @@ int main(int argc, char **argv)
     }
     c = zkt_certs();
     snprintf(g_cert, sizeof(g_cert),
-             "%s/server.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
+             "%s/root.crt,%s/client.crt,%s/clientkey.pem,password", c, c, c);
     lfd = stall_listener();
     if (lfd < 0) {
         zkc_fail("stall listener failed");

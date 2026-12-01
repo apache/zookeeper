@@ -45,5 +45,6 @@ enum ZOO_ERRORS {
 
 #define ZOO_SESSION_EVENT (-1)
 #define ZOO_NOTCONNECTED_STATE 999
+#define ZOO_CONFIG_NODE "/zookeeper/config"
 
 #endif

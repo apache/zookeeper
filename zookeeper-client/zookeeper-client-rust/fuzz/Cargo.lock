@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "apache-zookeeper"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "bitflags",
  "getrandom 0.2.17",
@@ -575,7 +575,7 @@ checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[package]]
 name = "zk-driver"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "aes",
  "base64ct",
@@ -623,11 +623,11 @@ dependencies = [
 
 [[package]]
 name = "zk-jute"
-version = "3.10.0"
+version = "3.11.0"
 
 [[package]]
 name = "zk-proto"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "zeroize",
  "zk-jute",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "zk-testkit"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "zk-jute",
  "zk-proto",
