@@ -30,9 +30,9 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
 use zk_jute::data::Stat;
 use zk_jute::handshake::CONNECT_RESPONSE_FRAME_LEN;
-use zk_jute::multi::{self, MultiBody, MultiItem, MultiKind};
+use zk_jute::multi::{self, MultiBody, MultiFit, MultiItem, MultiKind};
 use zk_jute::proto::{
-    Create2Response, CreateResponse, GetACLResponse, GetAllChildrenNumberResponse,
+    Create2Response, CreateResponse, ErrorResponse, GetACLResponse, GetAllChildrenNumberResponse,
     GetChildren2Response, GetChildrenResponse, GetDataResponse, GetEphemeralsResponse, ReplyHeader,
     SetDataResponse, WhoAmIResponse,
 };
@@ -292,6 +292,9 @@ struct Decoded {
     /// Sparse per-sub-operation chroot stripping log records for multi-operation transactions,
     /// stored as `(sub_op_index, records)` pairs in ascending index order.
     item_logs: Vec<(usize, Vec<LogRecord>)>,
+    /// Count mismatch of a lenient multi decode: the log site to emit and the number of results
+    /// that the reply holds.
+    mismatch: Option<(LogSite, usize)>,
 }
 
 /// Maps a transaction sub-operation opcode to its corresponding legacy C client completion log site
@@ -582,10 +585,9 @@ impl<T: Tokens> Connection<T> {
     /// - Successful matching dequeues the pending entry. Strictly positive server zxids advance
     ///   `core.last_zxid` (even for error replies). Active watch registrations are armed or
     ///   unwatch requests committed upon `ZOK` before completing the operation.
-    /// - Response bodies deserialize according to the expected request [`Shape`]. Error replies
-    ///   omit bodies, with the exception of synchronous direct multi-transactions containing
-    ///   per-operation error records. Deserialization failures reinstate the head and trigger
-    ///   teardown.
+    /// - Response bodies deserialize according to the expected request [`Shape`]. The decoder
+    ///   ignores the body of an error reply. Deserialization failures reinstate the head and
+    ///   trigger teardown.
     /// - Generates and queues `Output::Completion` alongside diagnostic log records. Direct
     ///   synchronous completions park the connection on `Work::Hold` and signal `Flow::Stop`.
     pub(crate) fn dispatch_reply(
@@ -602,13 +604,14 @@ impl<T: Tokens> Connection<T> {
                 return Flow::Done(ZINVALIDSTATE);
             }
             // Unlike C assertions, protocol violations trigger controlled connection teardown.
+            // With no pending request, the log line gives 0 as the expected xid.
             HeadMatch::NoHead => {
-                return Flow::Done(self.teardown(Cause::XidMismatch, 0, now));
+                return Flow::Done(self.teardown_xid_mismatch(0, hdr.xid, 0, now));
             }
             HeadMatch::Mismatch => {
                 self.emit_log(LogSite::UnexpectedResponse, Vec::new);
                 let head_xid = self.requests.fifo.front().map_or(0, |p| p.xid);
-                return Flow::Done(self.teardown_xid_mismatch(hdr.xid, head_xid, 0, now));
+                return Flow::Done(self.teardown_xid_mismatch(head_xid, hdr.xid, 0, now));
             }
             HeadMatch::Hit => {}
         }
@@ -691,9 +694,10 @@ impl<T: Tokens> Connection<T> {
     /// policy.
     ///
     /// Compatibility semantics:
-    /// - Under `ChrootPolicy::LegacyConcatNoEscape`: relies on `legacy::chroot::strip_c` byte
-    ///   prefix matching. Mismatches retain the raw server path and record an ERROR log entry
-    ///   reporting "server path %s does not include chroot path %s".
+    /// - Under `ChrootPolicy::LegacyConcatNoEscape`: follows the legacy C `sub_string` rule in
+    ///   `legacy::chroot::strip_c`. The chroot matches only at a component boundary. A mismatch
+    ///   keeps the raw server path and logs "server path %s does not include chroot path %s".
+    ///   The configuration node `/zookeeper/config` never logs.
     /// - Under `ChrootPolicy::Component`: executes canonical path component verification via
     ///   `legacy::chroot::strip`, returning `None` if the target path falls outside the chroot
     ///   hierarchy.
@@ -736,13 +740,18 @@ impl<T: Tokens> Connection<T> {
     /// teardown or close.
     ///
     /// Returns an `OpResult::teardown(rc)` package. Asynchronous (`Queued`) operations include
-    /// diagnostic legacy log records ("Calling COMPLETION_X ... failed=1 rc=%d"), whereas direct
-    /// synchronous completions omit log records. Associated watch registrations are discarded
-    /// without activation.
+    /// diagnostic legacy log records ("Calling COMPLETION_X ... failed=1 rc=%d"). A direct
+    /// synchronous completion has no such line. A direct multi has one line for each
+    /// sub-operation, as legacy C `free_completions` gives through `cleanup_failed_multi`.
+    /// The method discards the associated watch registrations and does not activate them.
     pub(crate) fn teardown_completion(&self, pending: Pending<T>, rc: i32) -> Output<T> {
         let delivery_logs = match pending.route {
             Route::Queued => self.completion_logs(&pending, true, rc, None),
-            Route::Direct => Vec::new(),
+            Route::Direct => {
+                let mut logs = Vec::new();
+                self.recv_failed_sub_op_logs(&pending.shape, pending.xid, rc, &mut logs);
+                logs
+            }
         };
         Output::Completion {
             token: pending.token,
@@ -793,9 +802,10 @@ impl<T: Tokens> Connection<T> {
     /// Constructs operation result payloads and completion log records for a correlated response
     /// frame.
     ///
-    /// Standard error responses omit bodies except for direct synchronous multi-transactions
-    /// containing trailing per-operation result bytes (mirroring C client `process_sync_completion`
-    /// behavior). Returns `None` if payload deserialization fails, prompting connection teardown.
+    /// The decoder ignores the body of an error reply. A multi with an error header fails every
+    /// sub-operation with the header code, as legacy C `process_sync_completion` and
+    /// `deserialize_response` do. Returns `None` if the payload does not deserialize. The caller
+    /// then tears down the connection.
     fn recv_reply_result(
         &self,
         pending: &Pending<T>,
@@ -805,21 +815,29 @@ impl<T: Tokens> Connection<T> {
     ) -> Option<(OpResult, Vec<LogRecord>)> {
         let failed = hdr.err != ZOK;
         let is_multi = matches!(pending.shape, Shape::Multi { .. });
-        let has_rest = body.len() > at;
-        let decode = !failed || (is_multi && pending.route == Route::Direct && has_rest);
         let fail = |rc: i32| OpResult {
             rc,
             zxid: hdr.zxid,
             origin: Origin::Reply,
             reply: None,
         };
-        if !decode {
+        if failed {
             let logs = self.completion_logs(pending, true, hdr.err, None);
             return Some((fail(hdr.err), logs));
         }
         match self.recv_decode_body(&pending.shape, body, at) {
-            Ok(d) => {
+            Ok(mut d) => {
                 let rc = if is_multi { d.rc } else { hdr.err };
+                if let Some((site, held)) = d.mismatch {
+                    let record = self
+                        .log
+                        .record(site, || vec![LogArg::I64(i64::from(pending.xid))]);
+                    // The line follows the lines of the results that the reply holds.
+                    match held.checked_sub(1) {
+                        Some(last) => d.item_logs.extend(record.map(|r| (last, vec![r]))),
+                        None => d.head_logs.extend(record),
+                    }
+                }
                 let logs = self.recv_delivery_logs(
                     pending,
                     failed,
@@ -873,6 +891,7 @@ impl<T: Tokens> Connection<T> {
             rc: ZOK,
             head_logs: Vec::new(),
             item_logs: Vec::new(),
+            mismatch: None,
         })
     }
 
@@ -930,6 +949,7 @@ impl<T: Tokens> Connection<T> {
             rc: ZOK,
             head_logs,
             item_logs: Vec::new(),
+            mismatch: None,
         })
     }
 
@@ -940,6 +960,11 @@ impl<T: Tokens> Connection<T> {
     /// transaction return code is defined by the first encountered sub-operation error other than
     /// `ZOK` or `ZRUNTIMEINCONSISTENCY`. Read-only multi-transactions (`MultiKind::MultiRead`) do
     /// not fail atomically and return `ZOK`.
+    ///
+    /// With `compat.multi_count_lenient`, a write multi follows the count rules of legacy C
+    /// `deserialize_multi`. A count mismatch fails the request with `ZMARSHALLINGERROR` and keeps
+    /// the connection. The reply keeps the results that it holds. Each operation without a result
+    /// gets an error result with `ZMARSHALLINGERROR`, as `cleanup_failed_multi` gives.
     fn recv_decode_multi(
         &self,
         r: &mut Reader<'_>,
@@ -947,8 +972,12 @@ impl<T: Tokens> Connection<T> {
         kind: MultiKind,
     ) -> Result<Decoded, DecodeFail> {
         let spare = self.recv.multi_spare.take();
-        let mut items = multi::decode_multi_into(r, expected, kind, spare)
-            .map_err(|_| DecodeFail::Malformed)?;
+        let (mut items, fit) = if self.compat.multi_count_lenient && kind == MultiKind::Multi {
+            multi::decode_multi_lenient(r, expected, kind, spare)
+        } else {
+            multi::decode_multi_into(r, expected, kind, spare).map(|v| (v, MultiFit::Complete))
+        }
+        .map_err(|_| DecodeFail::Malformed)?;
         let mut rc = ZOK;
         let mut item_logs = Vec::new();
         for (at, item) in items.iter_mut().enumerate() {
@@ -976,6 +1005,27 @@ impl<T: Tokens> Connection<T> {
                 item_logs.push((at, logs));
             }
         }
+        let held = items.len();
+        let mismatch = match fit {
+            MultiFit::Complete => None,
+            MultiFit::MoreThanOps => Some((LogSite::MultiMoreResults, held)),
+            MultiFit::FewerThanOps => {
+                items.resize(
+                    expected,
+                    MultiItem {
+                        wire_type: opcode::ERROR,
+                        err: ZMARSHALLINGERROR,
+                        body: MultiBody::Error(ErrorResponse {
+                            err: ZMARSHALLINGERROR,
+                        }),
+                    },
+                );
+                Some((LogSite::MultiFewerResults, held))
+            }
+        };
+        if mismatch.is_some() {
+            rc = ZMARSHALLINGERROR;
+        }
         let reply = match kind {
             MultiKind::Multi => Reply::Multi(items),
             MultiKind::MultiRead => {
@@ -988,6 +1038,7 @@ impl<T: Tokens> Connection<T> {
             rc,
             head_logs: Vec::new(),
             item_logs,
+            mismatch,
         })
     }
 
@@ -1048,6 +1099,25 @@ impl<T: Tokens> Connection<T> {
         }
     }
 
+    /// Appends one failure line for each sub-operation of a write multi, as legacy C
+    /// `cleanup_failed_multi` gives. Other shapes get no lines.
+    fn recv_failed_sub_op_logs(&self, shape: &Shape, xid: i32, rc: i32, logs: &mut Vec<LogRecord>) {
+        let Shape::Multi {
+            op_types,
+            kind: MultiKind::Multi,
+        } = shape
+        else {
+            return;
+        };
+        let x = i64::from(xid);
+        for op in op_types {
+            if let Some(site) = sub_op_site(*op) {
+                let record = self.log.record(site, || int_args(x, 1, i64::from(rc)));
+                logs.extend(record);
+            }
+        }
+    }
+
     /// Generates structured delivery log records for operation completions.
     ///
     /// Assembles the primary completion diagnostic record followed by any path stripping logs.
@@ -1091,7 +1161,12 @@ impl<T: Tokens> Connection<T> {
                         MultiBody::Error(e) => e.err,
                         _ => item.err,
                     };
-                    if let Some(site) = sub_op_site(*op) {
+                    // Legacy C deserialize_create2_to_string delivers a CREATE2 result to a
+                    // string completion and logs no completion line.
+                    let site = sub_op_site(*op).filter(|s| {
+                        *s != LogSite::CompletionString || item.wire_type != opcode::CREATE2
+                    });
+                    if let Some(site) = site {
                         let record = self.log.record(site, || {
                             int_args(x, i64::from(item_failed), i64::from(item_rc))
                         });
@@ -1105,20 +1180,12 @@ impl<T: Tokens> Connection<T> {
             }
             (
                 Shape::Multi {
-                    op_types,
                     kind: MultiKind::Multi,
+                    ..
                 },
                 _,
             ) => {
-                // Mirrors legacy C cleanup_failed_multi behavior in zookeeper.c,
-                // emitting synthetic failure logs for each sub-operation when the transaction
-                // fails.
-                for op in op_types {
-                    if let Some(site) = sub_op_site(*op) {
-                        let record = self.log.record(site, || int_args(x, 1, i64::from(rc)));
-                        logs.extend(record);
-                    }
-                }
+                self.recv_failed_sub_op_logs(&pending.shape, pending.xid, rc, &mut logs);
                 logs.extend(item_logs.into_iter().flat_map(|(_, l)| l));
             }
             _ => logs.extend(item_logs.into_iter().flat_map(|(_, l)| l)),
@@ -1633,25 +1700,38 @@ mod tests {
             Some(JString::from("/x"))
         );
         assert_eq!(c.strip_path(b"/app", &mut logs), Some(JString::from("/")));
-        // C client performs raw byte substring slicing without verifying slash component
-        // boundaries.
-        assert_eq!(
-            c.strip_path(b"/apple", &mut logs),
-            Some(JString::from("le"))
-        );
         assert!(logs.is_empty());
-        assert_eq!(
-            c.strip_path(b"/other", &mut logs),
-            Some(JString::from("/other"))
-        );
-        assert_eq!(sites(&logs), vec![LogSite::ChrootMismatch]);
-        assert_eq!(
-            logs[0].args,
-            vec![
-                LogArg::Str(JString::from("/other")),
-                LogArg::Str(JString::from("/app"))
-            ]
-        );
+        // The chroot matches only at a component boundary. Other paths stay raw and log.
+        for raw in [&b"/apple"[..], b"/app2/x", b"/other"] {
+            let mut logs = Vec::new();
+            assert_eq!(
+                c.strip_path(raw, &mut logs),
+                Some(JString::Bytes(raw.to_vec()))
+            );
+            assert_eq!(sites(&logs), vec![LogSite::ChrootMismatch]);
+            assert_eq!(
+                logs[0].args,
+                vec![
+                    LogArg::Str(JString::Bytes(raw.to_vec())),
+                    LogArg::Str(JString::from("/app"))
+                ]
+            );
+        }
+        // The configuration node is not in the chroot namespace and never logs. A chroot of
+        // /zookeeper contains it.
+        for (root, want) in [
+            ("/app", "/zookeeper/config"),
+            ("/zoo", "/zookeeper/config"),
+            ("/zookeeper", "/config"),
+        ] {
+            let c = conn_with(Compat::LEGACY_C, Some(root));
+            let mut logs = Vec::new();
+            assert_eq!(
+                c.strip_path(chroot::CONFIG_NODE, &mut logs),
+                Some(JString::from(want))
+            );
+            assert!(logs.is_empty(), "{root}");
+        }
         // Configured chroot root path "/" is treated as an empty chroot per C client
         // conventions.
         let c = conn_with(Compat::LEGACY_C, Some("/"));
@@ -1896,12 +1976,115 @@ mod tests {
         assert_eq!(rc, ZOK);
         assert!(matches!(reply, Reply::MultiRead(_)));
 
-        // Multi-operation payloads with sub-operation counts conflicting with headers trigger
-        // connection teardown.
+        // The legacy profile fails a count mismatch with ZMARSHALLINGERROR and keeps the
+        // connection. It fills the missing results with synthetic errors.
         let body = multi_body(&[(2, 0, vec![])]);
+        let (reply, rc) = c
+            .decode_reply(&multi_shape(&[2, 2]), &body, &mut logs)
+            .unwrap();
+        assert_eq!(rc, ZMARSHALLINGERROR);
+        let Reply::Multi(items) = reply else {
+            panic!("not a multi")
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].err, ZMARSHALLINGERROR);
+
+        // The native profile tears down the connection on a count mismatch.
+        let n = conn_with(Compat::NATIVE, Some("/app"));
         assert_eq!(
-            c.decode_reply(&multi_shape(&[2, 2]), &body, &mut logs),
+            n.decode_reply(&multi_shape(&[2, 2]), &body, &mut logs),
             Err(ZCONNECTIONLOSS)
+        );
+    }
+
+    #[test]
+    fn legacy_multi_with_more_results_fails_the_request() {
+        let mut c = conn();
+        c.requests
+            .fifo
+            .push_back(pending(10, opcode::MULTI, multi_shape(&[2]), Route::Queued));
+        let body = multi_body(&[(2, 0, vec![]), (2, 0, vec![])]);
+        let r = c.handle_read(&reply_frame(10, 20, 0, &body), Millis(1));
+        assert_eq!(r.rc, ZOK);
+        let (_, _, result, logs, _) = completion_of(drain(&mut c));
+        assert_eq!(result.rc, ZMARSHALLINGERROR);
+        let Some(Reply::Multi(items)) = result.reply else {
+            panic!("not a multi")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            sites(&logs),
+            vec![
+                LogSite::CompletionMulti,
+                LogSite::CompletionVoid,
+                LogSite::MultiMoreResults
+            ]
+        );
+        assert_eq!(ints(&logs[1]), vec![10, 0, 0]);
+        assert_eq!(ints(&logs[2]), vec![10]);
+    }
+
+    #[test]
+    fn legacy_multi_with_fewer_results_fails_the_missing_sub_ops() {
+        let mut c = conn();
+        c.requests.fifo.push_back(pending(
+            11,
+            opcode::MULTI,
+            multi_shape(&[1, 2, 5]),
+            Route::Queued,
+        ));
+        let body = multi_body(&[(1, 0, create("/a"))]);
+        let r = c.handle_read(&reply_frame(11, 20, 0, &body), Millis(1));
+        assert_eq!(r.rc, ZOK);
+        let (_, _, result, logs, _) = completion_of(drain(&mut c));
+        assert_eq!(result.rc, ZMARSHALLINGERROR);
+        let Some(Reply::Multi(items)) = result.reply else {
+            panic!("not a multi")
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].err, ZOK);
+        assert_eq!(
+            (items[1].err, items[2].err),
+            (ZMARSHALLINGERROR, ZMARSHALLINGERROR)
+        );
+        assert_eq!(
+            sites(&logs),
+            vec![
+                LogSite::CompletionMulti,
+                LogSite::CompletionString,
+                LogSite::MultiFewerResults,
+                LogSite::CompletionVoid,
+                LogSite::CompletionStat
+            ]
+        );
+        let m = i64::from(ZMARSHALLINGERROR);
+        assert_eq!(ints(&logs[1]), vec![11, 0, 0]);
+        assert_eq!(ints(&logs[2]), vec![11]);
+        assert_eq!(ints(&logs[3]), vec![11, 1, m]);
+        assert_eq!(ints(&logs[4]), vec![11, 1, m]);
+    }
+
+    #[test]
+    fn legacy_multi_with_no_results_fails_every_sub_op() {
+        let mut c = conn();
+        c.requests.fifo.push_back(pending(
+            12,
+            opcode::MULTI,
+            multi_shape(&[2, 13]),
+            Route::Queued,
+        ));
+        let r = c.handle_read(&reply_frame(12, 20, 0, &multi_body(&[])), Millis(1));
+        assert_eq!(r.rc, ZOK);
+        let (_, _, result, logs, _) = completion_of(drain(&mut c));
+        assert_eq!(result.rc, ZMARSHALLINGERROR);
+        assert_eq!(
+            sites(&logs),
+            vec![
+                LogSite::CompletionMulti,
+                LogSite::MultiFewerResults,
+                LogSite::CompletionVoid,
+                LogSite::CompletionVoid
+            ]
         );
     }
 
@@ -1939,6 +2122,33 @@ mod tests {
         assert_eq!(ints(&logs[1]), vec![6, 0, 0]);
     }
 
+    /// Verifies that a container create result in a multi logs no completion line, as legacy C
+    /// `deserialize_create2_to_string` does. The other sub-operations keep their lines.
+    #[test]
+    fn container_create_in_a_multi_logs_no_completion_line() {
+        let mut c = conn();
+        c.requests.fifo.push_back(pending(
+            13,
+            opcode::MULTI,
+            multi_shape(&[opcode::CREATE_CONTAINER, opcode::DELETE]),
+            Route::Queued,
+        ));
+        let c2 = Create2Response {
+            path: JString::from("/k"),
+            stat: stat(4),
+        };
+        let body = multi_body(&[(opcode::CREATE2, 0, enc(&c2)), (opcode::DELETE, 0, vec![])]);
+        let r = c.handle_read(&reply_frame(13, 20, 0, &body), Millis(1));
+        assert_eq!(r.rc, ZOK);
+        let (_, _, result, logs, _) = completion_of(drain(&mut c));
+        assert_eq!(result.rc, ZOK);
+        assert!(matches!(result.reply, Some(Reply::Multi(_))));
+        assert_eq!(
+            sites(&logs),
+            vec![LogSite::CompletionMulti, LogSite::CompletionVoid]
+        );
+    }
+
     #[test]
     fn failed_queued_multi_fakes_every_sub_op() {
         let mut c = conn();
@@ -1969,7 +2179,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_multi_decodes_an_error_body() {
+    fn direct_multi_with_an_error_header_ignores_the_body() {
         let mut c = conn();
         c.requests.fifo.push_back(pending(
             8,
@@ -1983,8 +2193,9 @@ mod tests {
         assert_eq!(r.rc, ZOK);
         let (_, route, result, logs, _) = completion_of(drain(&mut c));
         assert_eq!(route, Route::Direct);
-        assert_eq!(result.rc, ZNONODE);
-        assert!(matches!(result.reply, Some(Reply::Multi(_))));
+        // Every sub-operation fails with the header code, as in legacy C
+        // process_sync_completion.
+        assert_eq!((result.rc, result.reply), (ZNONODE, None));
         assert_eq!(
             sites(&logs),
             vec![
@@ -1996,7 +2207,7 @@ mod tests {
         let n = i64::from(ZNONODE);
         assert_eq!(ints(&logs[0]), vec![i64::from(completion::MULTI), 8, n]);
         assert_eq!(ints(&logs[1]), vec![8, 1, n]);
-        assert_eq!(ints(&logs[2]), vec![8, 1, -2]);
+        assert_eq!(ints(&logs[2]), vec![8, 1, n]);
     }
 
     #[test]
@@ -2083,6 +2294,20 @@ mod tests {
         };
         assert_eq!(result.origin, Origin::Teardown);
         assert!(delivery_logs.is_empty());
+        // A sync multi logs one failed line for each sub-operation, as legacy C
+        // free_completions does.
+        let p = pending(6, opcode::MULTI, multi_shape(&[2, 5]), Route::Direct);
+        let Output::Completion { delivery_logs, .. } = c.teardown_completion(p, ZCONNECTIONLOSS)
+        else {
+            panic!("not a completion")
+        };
+        assert_eq!(
+            sites(&delivery_logs),
+            vec![LogSite::CompletionVoid, LogSite::CompletionStat]
+        );
+        for l in &delivery_logs {
+            assert_eq!(ints(l), vec![6, 1, i64::from(ZCONNECTIONLOSS)]);
+        }
     }
 
     #[test]

@@ -666,39 +666,23 @@ int zoo_set_acl(zhandle_t *zh, const char *path, int version, const struct ACL_v
 }
 
 /*
- * Sets error codes on all multi-operation result slots when client side submission is aborted
- * prior to transmission, ensuring callers do not observe uninitialized results.
- */
-static int zks_multi_refused(zoo_op_result_t *results, int count, int rc)
-{
-    int i;
-    if (rc != ZBADARGUMENTS && results != NULL) {
-        for (i = 0; i < count; i++) {
-            results[i].err = rc;
-        }
-    }
-    return rc;
-}
-
-/*
- * Executes atomic multi-operation transactions synchronously, populating caller supplied
- * per-operation result structures regardless of overall transaction outcome.
+ * Executes atomic multi-operation transactions synchronously. A refused multi gets its result
+ * slots from zoo_amulti, and a reply fills them through the copy-out.
  */
 int zoo_multi(zhandle_t *zh, int count, const zoo_op_t *ops, zoo_op_result_t *results)
 {
     struct zks_sync *s;
     zkrs_sync_dst dst = ZKRS_SYNC_DST_INIT;
-    int refused;
     int rc;
-    if ((s = zks_sync_begin(zh, __func__, ZKRS_K_MULTI)) == NULL) {
-        return zks_multi_refused(results, count, ZSYSTEMERROR);
-    }
+    /*
+     * A failed waiter allocation or a refusal on the I/O thread (EDEADLK) returns ZSYSTEMERROR.
+     * Both leave the slots unchanged, as legacy C does when its allocation fails.
+     */
+    ZKS_SYNC_BEGIN_OR_RETURN(s, zh, __func__, ZKRS_K_MULTI);
     rc = zoo_amulti(zh, count, ops, results, (void_completion_t)ZKS_SYNC_MARKER, s);
-    refused = rc != ZOK;
     dst.results = results;
     dst.count = count;
-    rc = zks_sync_end(s, rc, &dst);
-    return refused ? zks_multi_refused(results, count, rc) : rc;
+    return zks_sync_end(s, rc, &dst);
 }
 
 int zoo_remove_watches(zhandle_t *zh, const char *path, ZooWatcherType wtype, watcher_fn watcher,

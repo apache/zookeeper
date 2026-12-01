@@ -711,9 +711,22 @@ impl CApi {
         out
     }
 
-    /// Prepends `chroot` to a client path using the legacy C `prepend_string` implementation.
-    pub fn prepend(&self, chroot: Option<&[u8]>, path: &[u8]) -> Vec<u8> {
-        Self::chroot_call(ffi::zkx_prepend, chroot, path)
+    /// Maps a client path to a server path with the legacy C `prepend_chroot` function. The
+    /// result is `None` when C rejects the path.
+    pub fn prepend(&self, chroot: Option<&[u8]>, path: &[u8], mode: i32) -> Option<Vec<u8>> {
+        let c = chroot.map(cstring);
+        let cp = c.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let p = cstring(path);
+        // SAFETY: `cp` is null or NUL-terminated, and `p` is NUL-terminated.
+        let r = unsafe { ffi::zkx_prepend(cp, p.as_ptr(), mode) };
+        if r.is_null() {
+            return None;
+        }
+        // SAFETY: `r` is non-null and points to a heap-allocated NUL-terminated C string.
+        let out = unsafe { copy_cstr(r) };
+        // SAFETY: The C wrapper allocates `r`, and this call frees it once.
+        unsafe { ffi::zkx_free(r.cast::<c_void>()) };
+        Some(out)
     }
 
     /// Strips `chroot` from a server path using the legacy C `sub_string` implementation.

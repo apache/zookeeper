@@ -471,17 +471,6 @@ impl WatchKeys {
     }
 }
 
-/// Borrows the corresponding legacy watch table for a kind, returning `None` for unsupported
-/// persistent categories.
-fn legacy_table<W>(l: &LegacyWatchers<W>, kind: WatchKind) -> Option<&LegacyWatchTable<W>> {
-    match kind {
-        WatchKind::Data => Some(&l.data),
-        WatchKind::Exist => Some(&l.exist),
-        WatchKind::Child => Some(&l.child),
-        WatchKind::Persistent | WatchKind::PersistentRecursive => None,
-    }
-}
-
 /// Mutably borrows the corresponding legacy watch table for a kind, returning `None` for
 /// unsupported persistent categories.
 fn legacy_table_mut<W>(
@@ -530,9 +519,8 @@ impl<W: Clone + Eq> Watches<W> {
     /// Indicates whether a watcher matching the specified type filter is actively armed on the
     /// path.
     ///
-    /// In legacy hash table mode, this mirrors C client `pathHasWatcher` behavior where passing
-    /// `None` unconditionally matches if the type is valid. In native ordered table mode, passing
-    /// `None` checks whether any watcher of that category is registered on the path.
+    /// In both modes, a `None` watcher matches only when the path has at least one watcher of
+    /// that type. This mirrors the legacy C `containsWatcher` check.
     pub(crate) fn has(&self, path: &[u8], wtype: i32, w: Option<&W>) -> bool {
         match &self.store {
             Store::Legacy(l) => l.has_watcher(path, wtype, w),
@@ -661,20 +649,7 @@ impl<W: Clone + Eq> Watches<W> {
     /// Verifies whether the server watch class corresponding to a watch kind remains armed by at
     /// least one watcher on the path.
     fn class_in_use(&self, kind: WatchKind, path: &[u8]) -> bool {
-        self.has(path, class_wtype(kind), None) && {
-            // Legacy C hash tables return true for `None` regardless of path occupancy,
-            // requiring an explicit inspection of the underlying bucket list.
-            match &self.store {
-                Store::Legacy(l) => match kind {
-                    WatchKind::Data | WatchKind::Exist => {
-                        l.data.watchers(path).next().is_some()
-                            || l.exist.watchers(path).next().is_some()
-                    }
-                    _ => legacy_table(l, kind).is_some_and(|t| t.watchers(path).next().is_some()),
-                },
-                Store::Ordered(_) => true,
-            }
-        }
+        self.has(path, class_wtype(kind), None)
     }
 
     /// Unregisters a watcher from all category tables across all paths.
@@ -1337,8 +1312,11 @@ mod tests {
         for (p, w) in [(&b"/d"[..], 1), (b"/e", 2), (b"/c", 3)] {
             assert!(l.has_watcher(p, WTYPE_ANY, Some(&w)));
         }
-        // Under legacy C compatibility, passing `None` matches any path for a valid watch type.
-        assert!(l.has_watcher(b"/nothing", WTYPE_CHILD, None));
+        // A `None` watcher matches only a path that has a watcher in a selected table.
+        assert!(!l.has_watcher(b"/nothing", WTYPE_CHILD, None));
+        assert!(l.has_watcher(b"/c", WTYPE_CHILD, None));
+        assert!(l.has_watcher(b"/e", WTYPE_DATA, None));
+        assert!(!l.has_watcher(b"/d", WTYPE_CHILD, None));
         for bad in [0, 4, 5, 6, -1] {
             assert!(!l.has_watcher(b"/d", bad, None));
             assert!(!l.has_watcher(b"/d", bad, Some(&1)));
@@ -1400,6 +1378,19 @@ mod tests {
         assert!(!l.has_watcher(b"/a", WTYPE_ANY, Some(&1)));
         // Legacy mode suppresses `WatchTerminated` event emission during watch removal.
         assert!(terminated(&mut l).is_empty());
+        // A removal of all watchers on a path with no watchers fails on the client.
+        for local in [true, false] {
+            assert_eq!(
+                l.check_remove_watches(b"/none", WTYPE_ANY, None, local),
+                Err(rc::ZNOWATCHER)
+            );
+        }
+        l.arm_watch(reg(WatchKind::Data, b"/a", 1), rc::ZOK);
+        assert_eq!(l.check_remove_watches(b"/a", WTYPE_ANY, None, true), Ok(()));
+        assert_eq!(
+            l.check_remove_watches(b"/a", WTYPE_ANY, None, true),
+            Err(rc::ZNOWATCHER)
+        );
 
         let mut n = native();
         n.arm_watch(reg(WatchKind::Data, b"/a", 1), rc::ZOK);

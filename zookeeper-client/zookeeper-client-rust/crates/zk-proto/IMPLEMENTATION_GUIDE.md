@@ -193,8 +193,8 @@ Invariants:
 
 - `tx` order: priority frames go before the first untouched frame. A frame with written bytes or a pin stays in place. An unsent `Connect` frame stays ahead of every priority insert.
 - `fifo` order matches the wire order of request frames.
-- A failed `submit` draws no xid and changes no queue.
-- `submit_early` runs the same admission gates and checks as `submit_with_data`, in the same order. It uses the early body only when the body holds the checked server path and has the expected length; otherwise it encodes the body again. A rejected early request draws no xid and changes no queue.
+- A failed `submit` changes no queue. With `compat.xid_per_call` (LEGACY_C), each call draws one xid before the gates, as legacy C `get_xid` does. Thus a failed call and a local watch removal also draw an xid. Without it (NATIVE), only a queued request draws an xid.
+- `submit_early` runs the same admission gates and checks as `submit_with_data`, in the same order. It uses the early body only when the body holds the checked server path and has the expected length; otherwise it encodes the body again. A rejected early request follows the same xid rule as `submit` and changes no queue.
 - `unacked` is the count of copied bytes that `handle_transmitted` did not acknowledge yet. A transport loss clears it (`clear_pins`).
 - `Pending::written` allows reply matching. On a plaintext transport, `handle_transmitted` sets it when the kernel accepts the last byte of the frame. On a TLS transport, `poll_transmit` sets it when it copies that byte (`mark_taken`), because the driver credits a whole TLS window at once. Teardown fails every pending request regardless of its `written` value.
 - Secret frames (`FrameBytes::Secret`) never leave as a plain `Vec` outside `poll_transmit`.
@@ -305,13 +305,14 @@ Sources: the doc comments of `auth.rs` and `sasl.rs`.
 
 Owns: `AuthState<T>`, `AuthEntry`, `AuthReplyJob`, `AuthReplyStep`, `SaslState`, and the `SaslNegotiation` value inside `Phase::Sasl`.
 
-Also in the package: `AuthState::{new, take_tokens, first_scheme}`, `SaslState::{new, advance_gen, is_live}`, `sasl_awaiting_mechanism`.
+Also in the package: `AuthState::{new, take_tokens}`, `SaslState::{new, advance_gen, is_live}`, `sasl_awaiting_mechanism`.
 
 Main functions:
 
 | Function | File |
 |---|---|
 | `pub fn add_auth(&mut self, scheme, cred, done, now) -> Result<(), AddAuthError<T>>` | auth.rs |
+| `pub fn add_auth_logged(&mut self, scheme, cred, done, now) -> Result<AuthAdded, AddAuthError<T>>` | auth.rs |
 | `fn on_auth_reply(&mut self, err: i32, now: Millis) -> Flow` | auth.rs |
 | `fn continue_auth_reply(&mut self, job: AuthReplyJob, now: Millis)` | auth.rs |
 | `fn queue_auth_resend(&mut self)` | auth.rs |
@@ -328,14 +329,14 @@ Main functions:
 
 Calls made:
 
-- `self.requests.push_priority`, `push_tail`, `Self::request_frame` (requests). Auth and SASL frames are `FrameBytes::Secret`.
+- `self.requests.push_priority`, `push_tail`, `drop_untouched_auth`, `Self::request_frame` (requests). Auth and SASL frames are `FrameBytes::Secret`.
 - `self.teardown(Cause::AuthFailed | Cause::SaslTeardown, ..)` (session).
 - `self.start_finalize(now)` from sasl (session).
 - `self.set_state`, `self.out.park(Work::AuthReply(..))`.
 
 Calls received:
 
-- `add_auth`, `handle_sasl_*`, `mark_sasl_failed`: driver.
+- `add_auth`, `add_auth_logged`, `handle_sasl_*`, `mark_sasl_failed`: driver. The legacy drivers use `add_auth_logged`, so the caller thread emits the send log.
 - `on_auth_reply`, `on_sasl_reply`: recv.
 - `continue_auth_reply`: `resume`.
 - `queue_auth_resend`: `continue_finalize` (session).
@@ -348,8 +349,11 @@ Invariants:
 
 - A token of `add_auth` stays in the core if and only if the call returns `Ok`.
 - One AUTH reply completes only the token of the packet that it answers, in both profiles (`PerRequest`). The reply takes the oldest index of `in_flight`. `poll_transmit` records an index when it copies the first byte of an auth frame, so the queue holds the wire order.
+- An AUTH reply without a pending request logs a WARN and changes nothing else, in both profiles.
+- `add_auth` sends a frame only when the state is connected. It appends the frame at the tail. In other states it only stores the credential.
 - `in_flight` belongs to one transport epoch. A transport change makes the old indexes stale, and the next access clears them.
-- `auth_lockpoints` (LEGACY_C) adds the lock points. `auth_insert` and `auth_reject_closed` keep the legacy insert position and state checks.
+- `queue_auth_resend` clears `in_flight` and drops the auth frames that have no copied byte. Then it queues one frame for each credential, so no credential goes out twice.
+- `auth_lockpoints` (LEGACY_C) adds the lock points. `auth_reject_closed` keeps the legacy state checks.
 - At most one `Start` or `Step` call is outstanding. A `Dispose` never waits.
 - A result with a stale `generation` changes nothing.
 - `AuthReplyJob.epoch` must be live when the job continues.

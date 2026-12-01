@@ -32,9 +32,9 @@ mod common;
 
 use common::{Profile, cause, connect_log};
 use zk_jute::{JString, rc};
-use zk_proto::{Cause, Interest, InterestOutcome, LogSite, Output, State, TerminateReason};
+use zk_proto::{Cause, Interest, InterestOutcome, LogSite, Output, Reply, State, TerminateReason};
 use zk_testkit::server::{Rule, RuleAction};
-use zk_testkit::{Event, Harness, WatcherId, server_addr};
+use zk_testkit::{Event, Harness, HarnessError, WatcherId, server_addr};
 
 /// Computes the C `hashtable.c` secondary hash over the DJB2 key hash of `zk_hashtable.c`.
 fn c_hash(key: &[u8]) -> u32 {
@@ -237,11 +237,11 @@ fn xid_mismatch_rc_follows_the_profile() {
     }
 }
 
-// Spec row "Chroot Path Validation" (C `sub_string`). Legacy C profiles strip
-// the chroot as a raw byte prefix (converting `"/apple/x"` under `"/app"` to
-// `"le/x"` without logging, and delivering non-matching paths unaltered with a
-// `ChrootMismatch` error log). The native profile enforces path-component
-// boundaries and drops both malformed events after logging `ChrootMismatch`.
+// Spec row "Chroot Path Validation" (C `sub_string`). Both profiles strip the
+// chroot only at a path component boundary, so `/apple/x` is outside `/app`.
+// Legacy C profiles deliver an outside path unchanged with a `ChrootMismatch`
+// log, but the configuration node has no log. The native profile logs and
+// drops the outside events, and it drops the unwatched configuration event.
 #[test]
 fn chroot_strip_follows_the_profile() {
     for p in Profile::ALL {
@@ -254,6 +254,7 @@ fn chroot_strip_follows_the_profile() {
         let mark = h.recorder().mark();
         h.server_mut().push_event(link, 1, "/apple/x", 5);
         h.server_mut().push_event(link, 1, "/other", 6);
+        h.server_mut().push_event(link, 3, "/zookeeper/config", 7);
         h.run_for(100).unwrap();
         let events: Vec<(Vec<u8>, usize)> = h
             .recorder()
@@ -284,11 +285,61 @@ fn chroot_strip_follows_the_profile() {
         } else {
             assert_eq!(
                 events,
-                vec![(b"le/x".to_vec(), 0), (b"/other".to_vec(), 1)],
+                vec![
+                    (b"/apple/x".to_vec(), 1),
+                    (b"/other".to_vec(), 1),
+                    (b"/zookeeper/config".to_vec(), 0)
+                ],
                 "{p:?}"
             );
             assert_eq!(mismatches, 0, "{p:?}");
         }
+    }
+}
+
+// Spec row "Chroot Path Validation" (C `prepend_chroot`). Legacy C profiles
+// send a sequential create of `/` under a chroot as `<chroot>/`. The node is
+// thus a child of the chroot, and the reply path is `/0000000000`. The native
+// profile rejects the call with `ZBADARGUMENTS` and sends nothing.
+#[test]
+fn sequential_create_of_root_follows_the_profile() {
+    for p in Profile::ALL {
+        let mut h = p
+            .builder_with(105, |c| c.chroot = Some(JString::from("/app")))
+            .build();
+        h.server_mut().create("/app", b"", 0).unwrap();
+        h.connect().unwrap();
+        let ops = h.ops();
+        let r = h.call(ops.create("/", b"", 2));
+        if p.is_native() {
+            assert!(
+                matches!(r, Err(HarnessError::Rejected { code, .. }) if code == rc::ZBADARGUMENTS),
+                "{p:?}: {r:?}"
+            );
+            assert_eq!(
+                h.server_mut().create("/app/0000000000", b"", 0),
+                Ok("/app/0000000000".to_owned())
+            );
+        } else {
+            let r = r.unwrap();
+            assert_eq!(r.rc, rc::ZOK, "{p:?}");
+            assert!(
+                matches!(&r.reply, Some(Reply::Path(s)) if s.as_bytes() == Some(&b"/0000000000"[..])),
+                "{p:?}: {:?}",
+                r.reply
+            );
+            assert_eq!(
+                h.server_mut().create("/app/0000000000", b"", 0),
+                Err(rc::ZNODEEXISTS),
+                "{p:?}"
+            );
+        }
+        // No sequence node escapes the chroot as a sibling.
+        assert_eq!(
+            h.server_mut().create("/app0000000000", b"", 0),
+            Ok("/app0000000000".to_owned()),
+            "{p:?}"
+        );
     }
 }
 

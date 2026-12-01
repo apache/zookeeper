@@ -33,8 +33,12 @@
  * - Watches are one-shot and do not fire on subsequent mutations unless
  *   re-registered.
  * - Removing a non-existent watcher returns ZNOWATCHER.
- * - Asynchronous remove-watches entry points accept a `void_completion_t`
- *   callback and invoke it upon completion.
+ * - A removal of all watchers on a path with no watchers returns
+ *   ZNOWATCHER for a local and for a server removal.
+ * - Asynchronous remove-watches entry points take a `void_completion_t`
+ *   callback and call it only for a server removal.
+ * - A local asynchronous removal completes before the call returns. It
+ *   does not call the completion and does not read or write the data.
  * - Calling zoo_set_watcher on a handle initialized with a NULL
  *   watcher returns the internal non-NULL no-op watcher stub (which is safe to
  *   call), and calling zoo_set_watcher(zh, NULL) returns the previously
@@ -165,12 +169,75 @@ int main(int argc, char **argv)
     zkc_await("cb", 1, 10000);
     zkc_ev("check", "watch events after remove all: %d",
            zkc_await_none("watch", 500));
-    /* zoo_aremove_watches with local=1 is covered in dev_misc. */
     rc = zkcs_remove_watches(zh, "/w", ZWATCHTYPE_ANY, NULL, NULL, 1);
     call("zoo_remove_watches /w local all none", rc);
     call("zoo_aset /w", zoo_aset(zh, "/w", "5", 1, -1, zkc_stat_cb, "set5"));
     zkc_await("cb", 1, 10000);
     zkc_ev("check", "watch events after set: %d", zkc_await_none("watch", 300));
+
+    /*
+     * Local asynchronous removals, as in the legacy TestClient
+     * testAsyncRemoveWatchers. The guard buffer is the completion data. It
+     * must stay unchanged, and no completion may occur.
+     */
+    {
+        unsigned char guard[256];
+        unsigned char ref[sizeof(guard)];
+        struct String_vector sv;
+        memset(guard, 0xA5, sizeof(guard));
+        guard[sizeof(guard) - 1] = '\0';
+        memcpy(ref, guard, sizeof(guard));
+
+        len = sizeof(buf);
+        rc = zkcs_wget(zh, "/w", zkc_watcher, "lrm", buf, &len, NULL);
+        call("zoo_wget /w lrm", rc);
+        call("zoo_aremove_watches /w lrm local guard",
+             zoo_aremove_watches(zh, "/w", ZWATCHTYPE_DATA, zkc_watcher,
+                                 "lrm", 1, zkc_void_cb, guard));
+        zkc_ev("check", "guard unchanged: %d",
+               memcmp(guard, ref, sizeof(guard)) == 0);
+        rc = zkcs_remove_watches(zh, "/w", ZWATCHTYPE_DATA, zkc_watcher,
+                                 "lrm", 1);
+        call("zoo_remove_watches /w lrm local again", rc);
+
+        len = sizeof(buf);
+        rc = zkcs_wget(zh, "/w", zkc_watcher, "lrm-null", buf, &len, NULL);
+        call("zoo_wget /w lrm-null", rc);
+        call("zoo_aremove_watches /w lrm-null local NULL data",
+             zoo_aremove_watches(zh, "/w", ZWATCHTYPE_DATA, zkc_watcher,
+                                 "lrm-null", 1, zkc_void_cb, NULL));
+
+        len = sizeof(buf);
+        rc = zkcs_wget(zh, "/w", zkc_watcher, "lrm-all", buf, &len, NULL);
+        call("zoo_wget /w lrm-all", rc);
+        memset(&sv, 0, sizeof(sv));
+        rc = zkcs_wget_children(zh, "/w", zkc_watcher, "lrm-kids", &sv);
+        call("zoo_wget_children /w lrm-kids", rc);
+        deallocate_String_vector(&sv);
+        call("zoo_aremove_all_watches /w local guard",
+             zoo_aremove_all_watches(zh, "/w", ZWATCHTYPE_ANY, 1,
+                                     zkc_void_cb, guard));
+        zkc_ev("check", "guard unchanged: %d",
+               memcmp(guard, ref, sizeof(guard)) == 0);
+        rc = zkcs_remove_all_watches(zh, "/w", ZWATCHTYPE_ANY, 1);
+        call("zoo_remove_all_watches /w local again", rc);
+        rc = zkcs_remove_all_watches(zh, "/w", ZWATCHTYPE_ANY, 0);
+        call("zoo_remove_all_watches /w server none", rc);
+        zkc_ev("check", "completions after local remove: %d",
+               zkc_await_none("cb", 300));
+
+        /* The removed watchers do not fire. */
+        call("zoo_aset /w", zoo_aset(zh, "/w", "6", 1, -1, zkc_stat_cb,
+                                     "set6"));
+        zkc_await("cb", 1, 10000);
+        call("zoo_acreate /w/l", zoo_acreate(zh, "/w/l", "", 0,
+                                             &ZOO_OPEN_ACL_UNSAFE,
+                                             ZOO_EPHEMERAL, zkc_string_cb,
+                                             "mk-l"));
+        zkc_await("cb", 1, 10000);
+        zkc_ev("check", "watch events after local remove: %d",
+               zkc_await_none("watch", 300));
+    }
 
     /* A handle initialized with a NULL default watcher. */
     nw = zookeeper_init(zkc_host(0), NULL, 10000, NULL, NULL, 0);

@@ -36,7 +36,7 @@
 #ifndef ZKS_LOG_SITES_H
 #define ZKS_LOG_SITES_H
 
-#define ZKS_CORE_SITE_TOTAL 110
+#define ZKS_CORE_SITE_TOTAL 113
 
 #define ZKS_CORE_SITES(X) \
     X(ResolveNoPort, ZOO_LOG_LEVEL_ERROR, "resolve_hosts", 868, 868, "no port in %s") \
@@ -56,10 +56,11 @@
     X(CleanupSessionState, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2147, 2148, "Calling a watcher for a ZOO_SESSION_EVENT and the state=%s") \
     X(CleanupSessionConnecting, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2151, 2151, "Calling a watcher for a ZOO_SESSION_EVENT and the state=CONNECTING_STATE") \
     X(CleanupPrevious, ZOO_LOG_LEVEL_DEBUG, "cleanup", 2156, 2156, "Previous connection=%s delay=%d") \
+    X(AuthReplyUnmatched, ZOO_LOG_LEVEL_WARN, "auth_completion_func", 2210, 2212, "Ignoring an authentication reply (rc=%d) that has no pending request") \
     X(AuthSchemeFailed, ZOO_LOG_LEVEL_ERROR, "auth_completion_func", 2221, 2222, "Authentication scheme %s failed. Connection closed.") \
     X(AuthSchemeSucceeded, ZOO_LOG_LEVEL_INFO, "auth_completion_func", 2225, 2225, "Authentication scheme %s succeeded") \
     X(SendAllAuth, ZOO_LOG_LEVEL_DEBUG, "send_auth_info", 2352, 2352, "Sending all auth info request to %s") \
-    X(SendLastAuth, ZOO_LOG_LEVEL_DEBUG, "zoo_add_auth", 5567, 5568, "Sending auth info request to %s") \
+    X(AddAuthSend, ZOO_LOG_LEVEL_DEBUG, "zoo_add_auth", 5567, 5568, "Sending auth info request to %s") \
     X(SendSetWatches, ZOO_LOG_LEVEL_DEBUG, "send_set_watches", 2401, 2401, "Sending set watches request to %s") \
     X(SockHandshakeSend, ZOO_LOG_LEVEL_ERROR, "prime_connection", 2496, 2496, "Socket %s zk retcode=%d, errno=%d(%s): failed to send a handshake packet: %s") \
     X(TcpNoDelay, ZOO_LOG_LEVEL_WARN, "zookeeper_set_sock_nodelay", 2675, 2676, "Unable to set TCP_NODELAY, latency may be effected") \
@@ -95,6 +96,8 @@
     X(SockFlushFailed, ZOO_LOG_LEVEL_ERROR, "check_events", 3232, 3232, "Socket %s zk retcode=%d, errno=%d(%s): failed while flushing send queue") \
     X(SockRecvFailed, ZOO_LOG_LEVEL_ERROR, "check_events", 3243, 3243, "Socket %s zk retcode=%d, errno=%d(%s): failed while receiving a server response") \
     X(SockSessionExpired, ZOO_LOG_LEVEL_ERROR, "check_events", 3280, 3280, "Socket %s zk retcode=%d, errno=%d(%s): sessionId=%#llx has expired.") \
+    X(MultiMoreResults, ZOO_LOG_LEVEL_ERROR, "deserialize_multi", 3453, 3454, "Multi reply xid=%#x has more results than operations") \
+    X(MultiFewerResults, ZOO_LOG_LEVEL_ERROR, "deserialize_multi", 3482, 3483, "Multi reply xid=%#x has fewer results than operations") \
     X(CompletionData, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3495, 3496, "Calling COMPLETION_DATA for xid=%#x failed=%d rc=%d") \
     X(CompletionStat, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3508, 3509, "Calling COMPLETION_STAT for xid=%#x failed=%d rc=%d") \
     X(CompletionStringList, ZOO_LOG_LEVEL_DEBUG, "deserialize_response", 3520, 3521, "Calling COMPLETION_STRINGLIST for xid=%#x failed=%d rc=%d") \

@@ -31,13 +31,14 @@
  *   prefix. Tested against an expired handle so that
  *   syntactically valid paths terminate at the state check with ZINVALIDSTATE
  *   without generating network traffic.
+ * - Under a chroot, the empty path and the relative paths "a" and "x" return
+ *   ZBADARGUMENTS. A sequential create of "/" maps to "<chroot>/", which
+ *   passes validation.
  * - NULL-safe entry points return ZBADARGUMENTS (or 0 for zoo_state).
  * - Malformed host strings return NULL and set errno = EINVAL.
  * - "h1/app,h2" parses "/app,h2" as the chroot path and h1 as the sole
  *   server endpoint.
- * - "/foo" initializes a handle with an empty server list. (The
- *   relative chroot path case is covered as a registered deviation in
- *   dev_chroot.)
+ * - "/foo" initializes a handle with an empty server list.
  * - Asynchronous getconfig under a chroot queries the unprefixed
  *   "/zookeeper/config" path.
  * - The client initialization log line emits the sessionPasswd marker
@@ -100,27 +101,25 @@ static void path_matrix(zhandle_t *zh, const char *label)
         }
     }
     /*
-     * Relative dot components and trailing slashes. Under a chroot, "/", "",
-     * "a", and "x" are verified separately as DEV checks in dev_chroot.
+     * Relative dot components, trailing slashes and relative paths. Both
+     * libraries give the same codes with and without a chroot.
      */
     {
-        int chroot = strcmp(label, "chroot") == 0;
-        size_t first = chroot ? 1 : 0;
-        size_t last = chroot ? 13 : 16;
         static const char *const extra[] = {"/", "//", "/a/", "/a//b", "/.",
                                             "/..", "/a/.", "/a/..", "/a/./b",
                                             "/a/../b", "/.a", "/a.", "/..a",
                                             "", "a", "x"};
+        size_t n = sizeof(extra) / sizeof(extra[0]);
         size_t i;
         for (m = 0; m < 4; m++) {
             int64_t ttl = (modes[m] & 4) ? 100 : -1;
             char line[64];
-            for (i = first; i < last; i++) {
-                line[i - first] = code_of(zoo_acreate_ttl(
+            for (i = 0; i < n; i++) {
+                line[i] = code_of(zoo_acreate_ttl(
                     zh, extra[i], "", 0, &ZOO_OPEN_ACL_UNSAFE, modes[m], ttl,
                     zkc_string_cb, "matrix"));
             }
-            line[i - first] = '\0';
+            line[i] = '\0';
             zkc_ev("check", "isValidPath %s mode=%d specials: %s", label,
                    modes[m], line);
         }

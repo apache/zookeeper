@@ -26,9 +26,10 @@
  *   unexecuted create sub-ops.
  * - Created paths returned by create sub-operations are truncated and
  *   NUL-terminated to fit the caller supplied buffer capacity.
- * - A count of 0 submits an empty multi batch that completes with ZOK;
- *   an invalid sub-operation path fails validation synchronously before any
- *   wire transmission.
+ * - A count of 0 submits an empty multi batch that completes with ZOK.
+ * - An invalid sub-operation path fails synchronously with ZBADARGUMENTS
+ *   before any wire transmission. Every result slot gets the return code,
+ *   and the completion is not called.
  * - Asynchronous zoo_amulti populates the caller's results[] array prior to
  *   invoking the void completion callback.
  *

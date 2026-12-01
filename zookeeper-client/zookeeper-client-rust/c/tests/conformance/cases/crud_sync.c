@@ -258,7 +258,7 @@ int main(int argc, char **argv)
     rc = zoo_delete(zh, "/cs/c", 0);
     zkc_ev("ret", "zoo_delete /cs/c v=0 -> %s", zkc_rc(rc));
 
-    /* Synchronous zoo_getconfig without a chroot (chroot behavior is covered in dev_chroot). */
+    /* Synchronous zoo_getconfig without a chroot. The chroot case covers a chrooted handle. */
     {
         char cfg[512];
         int cl = (int)sizeof(cfg) - 1;

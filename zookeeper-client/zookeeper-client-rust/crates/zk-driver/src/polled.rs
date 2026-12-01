@@ -436,6 +436,10 @@ impl<T: DriverTokens> Polled<T> {
 
     /// Registers an authentication credential with the active session.
     ///
+    /// When the session is open, the request goes out at once. As in `zoo_add_auth`, the caller
+    /// thread flushes the request and receives the send log through `ob`. A failed flush closes
+    /// the connection, as for a submitted request.
+    ///
     /// # Errors
     ///
     /// Returns [`AddAuthError`] if the authentication payload cannot be queued.
@@ -444,15 +448,27 @@ impl<T: DriverTokens> Polled<T> {
         scheme: JString,
         cred: SecretBytes,
         done: Option<T::Auth>,
+        ob: &mut Outbox<T>,
     ) -> Result<(), AddAuthError<T>> {
+        let mut st = self.io.lock_owner();
         let now = self.env.clock.now();
-        self.core.lock(&mut Unlocked::new_at_entry()).add_auth_or(
-            scheme,
-            cred,
-            done,
-            now,
-            ZINVALIDSTATE,
-        )
+        let mut proof = Unlocked::new_at_entry();
+        let sent = {
+            let mut core = self.core.lock(&mut proof);
+            let added = core.add_auth_logged_or(scheme, cred, done, now, ZINVALIDSTATE)?;
+            if let Some(rec) = added.log {
+                ob.push(Item::Log(rec));
+            }
+            core.pump(Self::FLAVOR, ob, &*self.env.host);
+            added.sent
+        };
+        if sent && st.io.has_socket() {
+            let cx = self.st_ctx();
+            if !st.io.flush_once_at(&cx, &mut proof, now) {
+                self.st_forced_close(&mut st, &mut proof, ob, now);
+            }
+        }
+        Ok(())
     }
 
     /// Updates the server ensemble list dynamically.
@@ -1283,7 +1299,8 @@ mod tests {
             p.add_auth(
                 JString::from("digest"),
                 SecretBytes::from(b"u:p".to_vec()),
-                None
+                None,
+                &mut ob
             )
             .is_ok()
         );
@@ -1321,7 +1338,8 @@ mod tests {
             p.add_auth(
                 JString::from("digest"),
                 SecretBytes::from(Vec::new()),
-                Some(AuthId::new(3))
+                Some(AuthId::new(3)),
+                &mut ob
             )
             .is_err()
         );

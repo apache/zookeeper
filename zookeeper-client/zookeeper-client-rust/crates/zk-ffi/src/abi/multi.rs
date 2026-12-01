@@ -25,11 +25,13 @@
 //! Znode paths and data buffers remain pinned in caller-managed C memory throughout this
 //! process. During the synchronous execution of `zkrs_submit`, `zk-proto` encodes these
 //! borrowed buffers directly into the outgoing wire frame, ensuring that no borrowed
-//! references outlive the call boundary. Legacy ZooKeeper C client semantics are rigorously
-//! enforced: any unsupported operation type (outside the recognized set of create, container
-//! create, delete, setData, and check) immediately triggers `ZUNIMPLEMENTED`, superseding
-//! any earlier sub-operation errors, while malformed sub-operation buffers or ACL vectors
-//! yield `ZMARSHALLINGERROR` during request serialization.
+//! references outlive the call boundary.
+//!
+//! The return codes follow legacy C `zoo_amulti`. An unsupported operation type gives
+//! `ZUNIMPLEMENTED` and replaces any earlier sub-operation error. Otherwise the first failed
+//! sub-operation sets the code. A bad path gives `ZBADARGUMENTS`, and an unrecoverable or
+//! closing handle gives `ZINVALIDSTATE`. A malformed buffer or ACL vector gives
+//! `ZMARSHALLINGERROR`. The shim fills every result slot of a refused multi with the code.
 
 use std::ffi::{c_char, c_int};
 use std::mem::offset_of;

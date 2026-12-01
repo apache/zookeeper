@@ -186,9 +186,8 @@ static void teardown(zhandle_t *zh)
     zkw_budget(0);
     add_auth(zh, "lt:p");
     /*
-     * On a connected legacy mt handle, zoo_add_auth does not wake the
-     * I/O thread, so frame transmission may wait until the T/3 ping interval
-     * (5 s for T = 15 s); allow up to 10 s.
+     * zoo_add_auth wakes the I/O thread, so the frame goes out at once. The
+     * 10 s limit only covers a slow host.
      */
     if (zkw_wait_count("A:lt", 1, 10000) != 0) {
         zkc_fail("the auth did not reach the proxy");

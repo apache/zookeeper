@@ -141,9 +141,8 @@ fn auth_in_closed_state_follows_the_profile() {
     }
 }
 
-/// Each `SET_AUTH` reply completes only the token of its corresponding packet. Native profiles
-/// enqueue auth packets at the tail (FIFO), while legacy C profiles prepend each packet at the
-/// head of the transmit queue (LIFO).
+/// Each `SET_AUTH` reply completes only the token of the oldest pending packet. Both profiles
+/// append each packet at the tail of the transmit queue, so the wire order is FIFO.
 #[test]
 fn auth_completion_is_per_request() {
     for p in Profile::ALL {
@@ -153,19 +152,12 @@ fn auth_completion_is_per_request() {
         let t2 = h.add_auth("digest", b"b:pw").unwrap();
         h.run_for(500).unwrap();
         let got = h.recorder().auth_results();
-        let (want, wire) = if p.is_native() {
-            (
-                vec![(vec![t1], rc::ZOK), (vec![t2], rc::ZOK)],
-                vec![pair("digest", "a"), pair("digest", "b")],
-            )
-        } else {
-            (
-                vec![(vec![t2], rc::ZOK), (vec![t1], rc::ZOK)],
-                vec![pair("digest", "b"), pair("digest", "a")],
-            )
-        };
-        assert_eq!(got, want, "{p:?}");
-        assert_eq!(link_auth(&h), wire, "{p:?}");
+        assert_eq!(got, vec![(vec![t1], rc::ZOK), (vec![t2], rc::ZOK)], "{p:?}");
+        assert_eq!(
+            link_auth(&h),
+            vec![pair("digest", "a"), pair("digest", "b")],
+            "{p:?}"
+        );
         assert_eq!(h.server().request_count(opcode::SET_AUTH), 2);
     }
 }
@@ -208,11 +200,10 @@ fn auth_resend_order_after_reconnect() {
     }
 }
 
-// During `Associating` without SASL, C `zoo_add_auth` transmits `SET_AUTH`
-// immediately and again upon handshake finalization, whereas the native
-// profile transmits it only once. Both profiles complete the auth token once.
+// During `Associating`, `add_auth` only stores the credential. The resend at handshake
+// finalization sends it once, and its reply completes the token once.
 #[test]
-fn auth_while_associating_is_duplicated_only_by_c() {
+fn auth_while_associating_is_sent_once() {
     for p in Profile::ALL {
         let mut h = p.harness(46);
         // Delay the handshake response to hold the client in `Associating`.
@@ -222,12 +213,9 @@ fn auth_while_associating_is_duplicated_only_by_c() {
         let t = h.add_auth("digest", b"u:pw").unwrap();
         h.connect().unwrap();
         h.run_for(500).unwrap();
-        let want = if p.is_native() { 1 } else { 2 };
-        assert_eq!(h.server().request_count(opcode::SET_AUTH), want, "{p:?}");
-        // Auth token completes exactly once under both profiles.
+        assert_eq!(h.server().request_count(opcode::SET_AUTH), 1, "{p:?}");
         let got = h.recorder().auth_results();
-        assert_eq!(got.len(), 1, "{p:?}: {got:?}");
-        assert_eq!(got[0], (vec![t], rc::ZOK));
+        assert_eq!(got, vec![(vec![t], rc::ZOK)], "{p:?}");
     }
 }
 
@@ -260,15 +248,14 @@ fn auth_failure_is_a_terminal_teardown() {
             "{p:?}"
         );
         h.expect_completion(slow, rc::ZAUTHFAILED).unwrap();
-        // Each reply completes only its corresponding token. Native queues at the tail so `good`
-        // succeeds before `bad` fails. C prepends at the head so `bad` fails first and teardown
-        // fails `good` with `ZAUTHFAILED`.
-        let res = h.recorder().auth_results();
+        // Each reply completes only the oldest pending token. Both profiles queue at the tail,
+        // so `good` succeeds before `bad` fails.
+        assert_eq!(
+            h.recorder().auth_results(),
+            vec![(vec![good], rc::ZOK), (vec![bad], rc::ZAUTHFAILED)],
+            "{p:?}"
+        );
         if p.is_native() {
-            assert_eq!(
-                res,
-                vec![(vec![good], rc::ZOK), (vec![bad], rc::ZAUTHFAILED)]
-            );
             let t: Vec<_> = h
                 .recorder()
                 .outputs()
@@ -280,12 +267,6 @@ fn auth_failure_is_a_terminal_teardown() {
                 })
                 .collect();
             assert_eq!(t, vec![(vec![w], TerminateReason::AuthFailed)]);
-        } else {
-            assert_eq!(
-                res,
-                vec![(vec![bad], rc::ZAUTHFAILED), (vec![good], rc::ZAUTHFAILED)],
-                "{p:?}"
-            );
         }
         assert!(
             h.recorder()

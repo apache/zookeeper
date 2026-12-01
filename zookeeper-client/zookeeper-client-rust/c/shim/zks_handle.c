@@ -173,7 +173,8 @@ static void zks_fill_init_args(zkrs_init_args *a, const char *host, int recv_tim
     }
     a->tls_env_allowed = zks_tls_env_allowed();
     a->sasl = sasl ? 1 : 0;
-    a->xid_seed = (int32_t)time(0);
+    /* Each handle starts its request xids at 1, as legacy C zookeeper_init_internal does. */
+    a->xid_seed = 1;
 #ifdef SOCK_CLOEXEC_ENABLED
     a->sock_cloexec = 1;
 #endif

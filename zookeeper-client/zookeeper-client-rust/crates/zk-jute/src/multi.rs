@@ -231,3 +231,59 @@ pub fn decode_multi_into(
     }
     Ok(items)
 }
+
+/// Fit of a multi reply to its request, as found by [`decode_multi_lenient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MultiFit {
+    /// The reply has one result for each operation.
+    Complete,
+    /// The reply has more results than operations. The decoder keeps the first `expected`
+    /// results and does not read the rest.
+    MoreThanOps,
+    /// The reply ends before each operation has a result. A terminator header, the end of the
+    /// buffer or a header that does not decode ends the reply.
+    FewerThanOps,
+}
+
+/// Decodes a multi reply with the count rules of legacy C `deserialize_multi`.
+///
+/// A count mismatch is not an error. The decoder keeps the results that it decodes and reports
+/// the mismatch as a [`MultiFit`]. A sub-result header that does not decode ends the reply, as
+/// a terminator does. The decoder clears `items` and keeps its heap capacity.
+///
+/// # Errors
+///
+/// Returns [`MultiError`] if a sub-result body does not decode or has an unexpected type. Legacy C
+/// has no defined result for a body that does not decode. Legacy C ignores the wire type and
+/// decodes the body by the local operation, but this decoder treats an unexpected type as a
+/// protocol defect.
+pub fn decode_multi_lenient(
+    r: &mut Reader<'_>,
+    expected: usize,
+    kind: MultiKind,
+    mut items: Vec<MultiItem>,
+) -> Result<(Vec<MultiItem>, MultiFit), MultiError> {
+    let fit = r.remaining().checked_div(MULTI_HEADER_LEN).unwrap_or(0);
+    items.clear();
+    items.reserve(expected.min(fit));
+    while let Ok(header) = MultiHeader::decode(r) {
+        if header.done {
+            break;
+        }
+        if items.len() >= expected {
+            return Ok((items, MultiFit::MoreThanOps));
+        }
+        let body = decode_body(r, header.r#type, kind)?;
+        items.push(MultiItem {
+            wire_type: header.r#type,
+            err: header.err,
+            body,
+        });
+    }
+    let fit = if items.len() < expected {
+        MultiFit::FewerThanOps
+    } else {
+        MultiFit::Complete
+    };
+    Ok((items, fit))
+}

@@ -422,6 +422,7 @@ Invariants:
 - The create and set ACL entry points put the `struct ACL_vector` pointer of the caller into the request as it is. C copies no entry.
 - `zoo_add_auth` holds `auth_lock` (through the exported `zoo_lock_auth`) around the whole `zkrs_add_auth` call.
 - `zoo_amulti` writes the call-time results as legacy does. It passes the `zoo_op_t` array of the caller, and `ops_len` counts the ops up to and including the first unsupported type. C copies no op.
+- On a nonzero return, `zoo_amulti` sets every result slot to the return code, with `value` and `stat` set to NULL, as legacy `fail_multi_results` does. It does not call the completion. A negative count returns `ZBADARGUMENTS` before the slots change. `zoo_multi` relies on this fill, and a failed waiter allocation leaves the slots unchanged.
 - The exported functions call each other as in section 2.5.
 
 ### Handle, threads and drain (C)

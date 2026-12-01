@@ -476,6 +476,15 @@ impl<T: Tokens> Requests<T> {
         self.tx.insert(at, frame);
     }
 
+    /// Removes the queued authentication frames that the driver has not copied yet.
+    ///
+    /// A partly sent frame stays, because its first bytes are already on the wire. Untouched
+    /// frames always follow the copied ones, so the copied prefix does not move.
+    pub(crate) fn drop_untouched_auth(&mut self) {
+        self.tx
+            .retain(|f| !(matches!(f.kind, FrameKind::Auth { .. }) && f.is_untouched()));
+    }
+
     /// Appends a pending request descriptor to the in-flight FIFO queue.
     pub(crate) fn push_pending(&mut self, pending: Pending<T>) {
         self.fifo.push_back(pending);
@@ -1444,9 +1453,16 @@ mod tests {
     fn xid_seed_and_wrap() {
         let mut r: Requests<Tk> = Requests::new(0);
         assert_eq!(r.next_xid(), 1);
+        let mut r: Requests<Tk> = Requests::new(-7);
+        assert_eq!((r.next_xid(), r.next_xid(), r.next_xid()), (1, 2, 3));
         let mut r: Requests<Tk> = Requests::new(i32::MAX);
         assert_eq!(r.next_xid(), i32::MAX);
         assert_eq!(r.next_xid(), 1);
+        // Legacy C get_xid gives MAX-1, MAX, 1, 2 across the wrap, so no reserved negative xid
+        // ever goes out.
+        let mut r: Requests<Tk> = Requests::new(i32::MAX - 1);
+        let got: Vec<i32> = (0..4).map(|_| r.next_xid()).collect();
+        assert_eq!(got, [i32::MAX - 1, i32::MAX, 1, 2]);
     }
 
     /// Validates that multiple priority insertions at the untouched boundary emerge in reverse
@@ -1467,6 +1483,30 @@ mod tests {
                 FrameKind::Ping,
                 FrameKind::Auth { entry: 0 },
                 FrameKind::SetWatches,
+                FrameKind::Request { xid: 1 }
+            ]
+        );
+    }
+
+    #[test]
+    fn drop_untouched_auth_keeps_started_frames() {
+        let mut r: Requests<Tk> = Requests::new(1);
+        let mut written = OutFrame::plain(FrameKind::Auth { entry: 0 }, vec![0; 8]);
+        written.written = 3;
+        r.push_tail(written);
+        let mut pinned = OutFrame::plain(FrameKind::Auth { entry: 1 }, vec![0; 8]);
+        pinned.pinned = true;
+        r.push_tail(pinned);
+        r.push_tail(OutFrame::plain(FrameKind::Auth { entry: 2 }, vec![0; 8]));
+        r.push_tail(OutFrame::plain(FrameKind::Request { xid: 1 }, vec![0; 8]));
+        r.push_tail(OutFrame::secret(FrameKind::Auth { entry: 3 }, vec![0; 8]));
+        r.drop_untouched_auth();
+        let kinds: Vec<FrameKind> = r.tx.iter().map(|f| f.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FrameKind::Auth { entry: 0 },
+                FrameKind::Auth { entry: 1 },
                 FrameKind::Request { xid: 1 }
             ]
         );

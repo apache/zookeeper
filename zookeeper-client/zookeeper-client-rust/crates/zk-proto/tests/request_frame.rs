@@ -284,7 +284,7 @@ fn xids(wire: &[u8]) -> Vec<i32> {
 }
 
 /// Registers a `digest` authentication credential on a connected session, queuing an `AUTH` packet
-/// at the priority insertion boundary.
+/// at the tail of the send queue.
 fn auth(c: &mut Connection<Tk>) {
     let cred = SecretBytes::new(b"u:pw".to_vec());
     assert!(
@@ -293,10 +293,10 @@ fn auth(c: &mut Connection<Tk>) {
     );
 }
 
-/// Verifies that priority authentication frames are inserted immediately behind frames already
-/// pinned by in-flight transmit copies or buffer lending, and ahead of all unstarted queued frames.
+/// Verifies that an authentication frame goes to the tail of the send queue. A frame pinned by a
+/// transmit copy or a lent buffer keeps its place, and the wire stays intact.
 #[test]
-fn an_auth_goes_behind_the_pinned_frames_only() {
+fn an_auth_goes_to_the_tail_behind_the_pinned_frames() {
     const AUTH_XID: i32 = -4;
     let mut c = established();
     let sets: Vec<i32> = (0..4).map(|_| queue(&mut c, set(COPY_MAX))).collect();
@@ -306,7 +306,7 @@ fn an_auth_goes_behind_the_pinned_frames_only() {
     auth(&mut c);
     c.handle_transmitted(n, Millis(0));
     out.extend_from_slice(&send_all(&mut c));
-    assert_eq!(xids(&out), [sets[0], AUTH_XID, sets[1], sets[2], sets[3]]);
+    assert_eq!(xids(&out), [sets[0], sets[1], sets[2], sets[3], AUTH_XID]);
 
     let big = queue(&mut c, set(LEND_MIN));
     let tail = queue(&mut c, set(10));
@@ -317,5 +317,5 @@ fn an_auth_goes_behind_the_pinned_frames_only() {
     auth(&mut c);
     c.handle_transmitted(n, Millis(0));
     out.extend_from_slice(&send_all(&mut c));
-    assert_eq!(xids(&out), [big, AUTH_XID, tail]);
+    assert_eq!(xids(&out), [big, tail, AUTH_XID]);
 }

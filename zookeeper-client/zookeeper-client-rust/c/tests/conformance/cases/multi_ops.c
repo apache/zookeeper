@@ -23,10 +23,10 @@
  * Invariants:
  * - A 20-operation multi batch serializes and executes all sub-operations in
  *   array order for both synchronous and asynchronous calls.
- * - An unrecognized opcode at index 2 fails validation with ZUNIMPLEMENTED,
- *   applying submission-time initialization to results[0..1] while leaving
- *   results[2..] unmodified and avoiding any read of the unknown op's union
- *   payload.
+ * - An unrecognized opcode at index 2 fails validation with ZUNIMPLEMENTED
+ *   and does not read the union payload of the unknown op. Every result slot
+ *   gets the return code, with value and stat set to NULL. Only the create
+ *   before the unknown op changes its valuelen.
  * - A create sub-operation with a NULL ACL vector pointer serializes an empty
  *   ACL list, which the server rejects with ZINVALIDACL.
  *
@@ -62,13 +62,8 @@ static void reset(void)
     }
 }
 
-/*
- * Emits per-operation multi results. Passing with_err == 0 masks res[i].err
- * when comparing synchronous pre-send validation failures (where Rust
- * populates every res[i].err per spec section "Defined Results in Synchronous
- * Multi-Operations", verified in dev_misc).
- */
-static void show_as(const char *what, int rc, int n, int with_err)
+/* Emits the return code and the per-operation multi results. */
+static void show(const char *what, int rc, int n)
 {
     int i;
     zkc_ev("ret", "%s -> %s", what, zkc_rc(rc));
@@ -79,18 +74,12 @@ static void show_as(const char *what, int rc, int n, int with_err)
         memcpy(v, vbuf[i], 15);
         v[15] = '\0';
         zkc_ev("ret", "  [%d] err=%s valuelen=%d value=%s buf=\"%s\" %s", i,
-               !with_err ? "-"
-               : (res[i].err == 12345 ? "UNTOUCHED" : zkc_rc(res[i].err)),
+               res[i].err == 12345 ? "UNTOUCHED" : zkc_rc(res[i].err),
                res[i].valuelen,
                res[i].value == NULL ? "NULL"
                : (res[i].value == vbuf[i] ? "BUF" : "OTHER"),
                v, sb);
     }
-}
-
-static void show(const char *what, int rc, int n)
-{
-    show_as(what, rc, n, 1);
 }
 
 /* Populates ops[1..NOPS-1] with child create or delete sub-operations under root. */
@@ -160,7 +149,7 @@ int main(int argc, char **argv)
     reset();
     unknown_at_2(ops, "/mu");
     rc = zkcs_multi(zh, 4, ops, res);
-    show_as("zoo_multi unknown at 2", rc, 4, 0);
+    show("zoo_multi unknown at 2", rc, 4);
 
     reset();
     unknown_at_2(ops, "/mua");

@@ -94,7 +94,11 @@ unsafe extern "C" {
     pub(crate) fn zkx_is_valid_path(path: *const c_char, mode: c_int) -> c_int;
     pub(crate) fn zkx_is_sequence(mode: c_int) -> c_int;
     pub(crate) fn zkx_count_hosts(hosts: *const c_char) -> c_int;
-    pub(crate) fn zkx_prepend(chroot: *const c_char, path: *const c_char) -> *mut c_char;
+    pub(crate) fn zkx_prepend(
+        chroot: *const c_char,
+        path: *const c_char,
+        mode: c_int,
+    ) -> *mut c_char;
     pub(crate) fn zkx_sub_string(chroot: *const c_char, path: *const c_char) -> *mut c_char;
     pub(crate) fn zkx_free(p: *mut c_void);
     pub(crate) fn zkx_strtol0(s: *const c_char, used: *mut usize) -> c_long;

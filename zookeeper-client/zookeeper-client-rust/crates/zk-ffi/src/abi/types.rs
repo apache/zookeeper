@@ -716,8 +716,7 @@ pub struct zkrs_init_args {
     pub tls_env_allowed: u32,
     /// Non-zero flag indicating that SASL parameters were configured via `zookeeper_init_sasl`.
     pub sasl: u32,
-    /// Initial seed value used to initialize the transaction ID generator, typically derived from
-    /// `time(0)`.
+    /// The first request xid of the handle. The shim sets 1. A non-positive value becomes 1.
     pub xid_seed: i32,
     /// Non-zero flag indicating whether `SOCK_CLOEXEC` socket creation behavior was enabled at
     /// compile time.

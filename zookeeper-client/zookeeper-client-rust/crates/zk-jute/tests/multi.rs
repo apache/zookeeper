@@ -28,8 +28,8 @@
 
 use zk_jute::data::Stat;
 use zk_jute::multi::{
-    MultiBody, MultiError, MultiItem, MultiKind, decode_multi, decode_multi_into, encode_end,
-    encode_op_header,
+    MultiBody, MultiError, MultiFit, MultiItem, MultiKind, decode_multi, decode_multi_into,
+    decode_multi_lenient, encode_end, encode_op_header,
 };
 use zk_jute::proto::{
     Create2Response, CreateResponse, ErrorResponse, GetChildrenResponse, GetDataResponse,
@@ -269,4 +269,66 @@ fn decode_into_reuses_the_item_storage() {
     // Count mismatch decode errors return `Err` without exposing partially decoded items.
     let bad = decode_multi_into(&mut Reader::new(&b), 2, MultiKind::Multi, items);
     assert!(matches!(bad, Err(MultiError::CountMismatch { .. })));
+}
+
+fn lenient(b: &[u8], expected: usize) -> Result<(Vec<MultiItem>, MultiFit), MultiError> {
+    decode_multi_lenient(&mut Reader::new(b), expected, MultiKind::Multi, Vec::new())
+}
+
+/// A lenient decode keeps the results it reads and reports a count mismatch as a fit, as
+/// legacy C `deserialize_multi` does.
+#[test]
+fn lenient_decode_reports_the_count_fit() {
+    let mut b = Vec::new();
+    header(opcode::DELETE, 0, &mut b);
+    header(opcode::CHECK, 0, &mut b);
+    end(&mut b);
+    let (items, fit) = lenient(&b, 2).unwrap();
+    assert_eq!((items.len(), fit), (2, MultiFit::Complete));
+
+    // More results than operations: keep the first ones and stop at the extra header.
+    let (items, fit) = lenient(&b, 1).unwrap();
+    assert_eq!(fit, MultiFit::MoreThanOps);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].wire_type, opcode::DELETE);
+    let (items, fit) = lenient(&b, 0).unwrap();
+    assert_eq!((items.len(), fit), (0, MultiFit::MoreThanOps));
+
+    // An early terminator gives fewer results.
+    let (items, fit) = lenient(&b, 3).unwrap();
+    assert_eq!((items.len(), fit), (2, MultiFit::FewerThanOps));
+}
+
+/// The end of the buffer or a short header ends the reply. A body that does not decode is
+/// still an error.
+#[test]
+fn lenient_decode_treats_a_bad_header_as_the_end() {
+    let mut b = Vec::new();
+    header(opcode::SET_DATA, 0, &mut b);
+    SetDataResponse { stat: stat(7) }.encode(&mut b);
+    let (items, fit) = lenient(&b, 2).unwrap();
+    assert_eq!((items.len(), fit), (1, MultiFit::FewerThanOps));
+    b.extend_from_slice(&[0, 0]);
+    let (items, fit) = lenient(&b, 2).unwrap();
+    assert_eq!((items.len(), fit), (1, MultiFit::FewerThanOps));
+    let (items, fit) = lenient(&b, 1).unwrap();
+    assert_eq!((items.len(), fit), (1, MultiFit::Complete));
+    assert_eq!(lenient(&[], 0).unwrap().1, MultiFit::Complete);
+    assert_eq!(lenient(&[], 1).unwrap().1, MultiFit::FewerThanOps);
+
+    let mut b = Vec::new();
+    header(opcode::CREATE, 0, &mut b);
+    b.extend_from_slice(&(-3i32).to_be_bytes());
+    end(&mut b);
+    assert_eq!(
+        lenient(&b, 1),
+        Err(MultiError::Decode(DecodeError::NegativeString(-3)))
+    );
+    let mut b = Vec::new();
+    header(opcode::GET_DATA, 0, &mut b);
+    end(&mut b);
+    assert_eq!(
+        lenient(&b, 1),
+        Err(MultiError::UnexpectedType(opcode::GET_DATA))
+    );
 }

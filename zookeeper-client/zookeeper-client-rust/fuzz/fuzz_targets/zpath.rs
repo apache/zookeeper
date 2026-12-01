@@ -26,7 +26,7 @@
 use apache_zookeeper::ZPath;
 use libfuzzer_sys::fuzz_target;
 use zk_fuzz::Cursor;
-use zk_proto::legacy::chroot::{join_legacy, prepend_c, strip, strip_c, strip_event};
+use zk_proto::legacy::chroot::{join_legacy, prepend_c, strip, strip_c};
 use zk_proto::legacy::path::is_valid_path;
 use zk_proto::native::{join_component, strip_str, validate_path_strict};
 
@@ -88,10 +88,10 @@ fuzz_target!(|data: &[u8]| {
 
     let _ = is_valid_path(path, mode);
     let chroot = (!root.is_empty()).then_some(root);
-    // Legacy C client behavior: a 1-byte root path ("/") resolves to the chroot path itself.
-    let full = prepend_c(chroot, path);
-    let back = strip_c(chroot, &full);
-    if path.len() > 1 {
+    // The legacy C rules: every path that prepend_c accepts strips back to itself with no log.
+    if let Some(full) = prepend_c(chroot, path, mode) {
+        let back = strip_c(chroot, &full);
+        assert!(!back.mismatch, "prepended path must reside within the chroot");
         assert_eq!(back.path.as_ref(), path, "strip_c did not invert prepend_c");
     }
     // Component-aware chroot stripping: a joined path must strip back cleanly on a boundary.
@@ -106,5 +106,5 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(s.path.as_ref(), path, "strip did not invert join_legacy");
         }
     }
-    let _ = strip_event(chroot, path, mode & 1 == 1);
+    let _ = strip_c(chroot, path);
 });

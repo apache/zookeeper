@@ -160,10 +160,11 @@ log_sites! {
     CleanupSessionState => (Debug, "zookeeper.c", "cleanup", 2147, "Calling a watcher for a ZOO_SESSION_EVENT and the state=%s");
     CleanupSessionConnecting => (Debug, "zookeeper.c", "cleanup", 2151, "Calling a watcher for a ZOO_SESSION_EVENT and the state=CONNECTING_STATE");
     CleanupPrevious => (Debug, "zookeeper.c", "cleanup", 2156, "Previous connection=%s delay=%d");
+    AuthReplyUnmatched => (Warn, "zookeeper.c", "auth_completion_func", 2210, "Ignoring an authentication reply (rc=%d) that has no pending request");
     AuthSchemeFailed => (Error, "zookeeper.c", "auth_completion_func", 2221, "Authentication scheme %s failed. Connection closed.");
     AuthSchemeSucceeded => (Info, "zookeeper.c", "auth_completion_func", 2225, "Authentication scheme %s succeeded");
     SendAllAuth => (Debug, "zookeeper.c", "send_auth_info", 2352, "Sending all auth info request to %s");
-    SendLastAuth => (Debug, "zookeeper.c", "zoo_add_auth", 5567, "Sending auth info request to %s");
+    AddAuthSend => (Debug, "zookeeper.c", "zoo_add_auth", 5567, "Sending auth info request to %s");
     SendSetWatches => (Debug, "zookeeper.c", "send_set_watches", 2401, "Sending set watches request to %s");
     SockHandshakeSend => (Error, "zookeeper.c", "prime_connection", 2496, "Socket %s zk retcode=%d, errno=%d(%s): failed to send a handshake packet: %s");
     TcpNoDelay => (Warn, "zookeeper.c", "zookeeper_set_sock_nodelay", 2675, "Unable to set TCP_NODELAY, latency may be effected");
@@ -199,6 +200,8 @@ log_sites! {
     SockFlushFailed => (Error, "zookeeper.c", "check_events", 3232, "Socket %s zk retcode=%d, errno=%d(%s): failed while flushing send queue");
     SockRecvFailed => (Error, "zookeeper.c", "check_events", 3243, "Socket %s zk retcode=%d, errno=%d(%s): failed while receiving a server response");
     SockSessionExpired => (Error, "zookeeper.c", "check_events", 3280, "Socket %s zk retcode=%d, errno=%d(%s): sessionId=%#llx has expired.");
+    MultiMoreResults => (Error, "zookeeper.c", "deserialize_multi", 3453, "Multi reply xid=%#x has more results than operations");
+    MultiFewerResults => (Error, "zookeeper.c", "deserialize_multi", 3482, "Multi reply xid=%#x has fewer results than operations");
     CompletionData => (Debug, "zookeeper.c", "deserialize_response", 3495, "Calling COMPLETION_DATA for xid=%#x failed=%d rc=%d");
     CompletionStat => (Debug, "zookeeper.c", "deserialize_response", 3508, "Calling COMPLETION_STAT for xid=%#x failed=%d rc=%d");
     CompletionStringList => (Debug, "zookeeper.c", "deserialize_response", 3520, "Calling COMPLETION_STRINGLIST for xid=%#x failed=%d rc=%d");

@@ -154,16 +154,17 @@ impl Driver {
     }
 
     /// Registers authentication credentials (`zoo_add_auth`) to be transmitted to the ensemble upon
-    /// connection.
+    /// connection. The send log and any st completions go to `ob`.
     pub(crate) fn add_auth(
         &self,
         scheme: JString,
         cred: SecretBytes,
         done: Option<<CTokens as zk_proto::Tokens>::Auth>,
+        ob: &mut Outbox<CTokens>,
     ) -> Result<(), AddAuthError<CTokens>> {
         match self {
-            Self::Mt(s) => s.add_auth(scheme, cred, done),
-            Self::St(p) => p.add_auth(scheme, cred, done),
+            Self::Mt(s) => s.add_auth(scheme, cred, done, ob),
+            Self::St(p) => p.add_auth(scheme, cred, done, ob),
         }
     }
 

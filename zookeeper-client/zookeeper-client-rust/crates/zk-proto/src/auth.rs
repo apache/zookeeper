@@ -27,19 +27,23 @@
 //! therefore tracks its internal entry index; `poll_transmit` records this index upon writing
 //! the frame's initial byte, allowing inbound server replies to resolve entries in precise wire
 //! order.
+//!
+//! Each reply completes only the entry at the head of that order, with its own return code. A
+//! reply with no recorded request only logs a warning. This is the legacy C
+//! `auth_completion_func` rule, and both profiles use it.
 
 use std::collections::VecDeque;
 
 use zk_jute::proto::RequestHeader;
 use zk_jute::{JString, Record, begin_frame, finish_frame, opcode, rc, xid};
 
-use crate::compat::{AuthInsert, AuthResend, CloseMode};
+use crate::compat::{AuthResend, CloseMode};
 use crate::connection::Connection;
 use crate::hooks::Tokens;
 use crate::log::{LogArg, LogSite};
 use crate::output::{Output, Work};
 use crate::recv::Flow;
-use crate::request::AddAuthError;
+use crate::request::{AddAuthError, AuthAdded};
 use crate::requests::{FrameKind, OutFrame};
 use crate::secret::SecretBytes;
 use crate::state::{Cause, State};
@@ -68,6 +72,9 @@ pub(crate) struct AuthState<T: Tokens> {
     /// Transport epoch corresponding to the contents of `in_flight`, invalidating queued entries
     /// on connection resets.
     in_flight_epoch: u64,
+    /// List indices of authentication frames that wait for a reply on this session, in wire
+    /// order. This is the pending list of legacy C. A teardown completes these tokens first.
+    queued: VecDeque<usize>,
 }
 
 impl<T: Tokens> AuthState<T> {
@@ -77,30 +84,34 @@ impl<T: Tokens> AuthState<T> {
             list: Vec::new(),
             in_flight: VecDeque::new(),
             in_flight_epoch: 0,
+            queued: VecDeque::new(),
         }
     }
 
-    /// Extracts all outstanding completion tokens in registration order while preserving entry
-    /// definitions for session replay.
-    pub(crate) fn take_tokens(&mut self) -> Vec<T::Auth> {
-        self.list.iter_mut().filter_map(|e| e.done.take()).collect()
-    }
-
-    /// Retrieves the authentication scheme of the initial entry for logging and error reporting.
-    pub(crate) fn first_scheme(&self) -> Option<&JString> {
-        self.list.first().map(|e| &e.scheme)
-    }
-
-    /// Consumes the pending completion token and scheme for an entry referenced by an inbound
-    /// reply.
+    /// Extracts all outstanding completion tokens and keeps the entries for the session replay.
     ///
-    /// Yields `None` for the token if it was previously consumed by a prior reply or connection
-    /// reset. If no entry matches, falls back to the initial scheme or defaults to an empty string.
-    fn take_reply(&mut self, entry: Option<usize>) -> (Option<T::Auth>, JString) {
-        match entry.and_then(|i| self.list.get_mut(i)) {
-            Some(e) => (e.done.take(), e.scheme.clone()),
-            None => (None, self.first_scheme().cloned().unwrap_or_default()),
+    /// As in legacy C `get_auth_completions`, the tokens of frames that wait for a reply come
+    /// first, in wire order. The tokens of stored credentials follow in registration order.
+    pub(crate) fn take_tokens(&mut self) -> Vec<T::Auth> {
+        let mut tokens: Vec<T::Auth> = core::mem::take(&mut self.queued)
+            .into_iter()
+            .filter_map(|i| self.list.get_mut(i).and_then(|e| e.done.take()))
+            .collect();
+        tokens.extend(self.list.iter_mut().filter_map(|e| e.done.take()));
+        tokens
+    }
+
+    /// Consumes the pending completion token and scheme for the entry that a reply matches.
+    ///
+    /// Yields `None` for the token if a prior reply or a connection reset consumed it. Yields
+    /// `None` overall if the reply matches no entry.
+    fn take_reply(&mut self, entry: Option<usize>) -> Option<(Option<T::Auth>, JString)> {
+        let i = entry?;
+        if let Some(at) = self.queued.iter().position(|&q| q == i) {
+            let _ = self.queued.remove(at);
         }
+        let e = self.list.get_mut(i)?;
+        Some((e.done.take(), e.scheme.clone()))
     }
 }
 
@@ -140,10 +151,13 @@ impl<T: Tokens> Connection<T> {
     /// - If the connection is unrecoverable (`state < 0`) or closed when `auth_reject_closed` is
     ///   configured, submission returns `ZINVALIDSTATE`.
     /// - Otherwise, the credential and completion token are appended to internal connection state.
-    /// - When connected (or when associating without SASL configured), constructs an `AuthPacket`
-    ///   frame (xid -4, op 100) embedding the entry index. Insertion order (priority boundary or
-    ///   queue tail) is governed by `auth_insert`. Wire transmission records the entry index for
+    /// - In `Connected` or `ReadOnly`, an `AuthPacket` frame (xid -4, op 100) goes to the tail of
+    ///   the send queue, after earlier requests. Wire transmission records the entry index for
     ///   response matching.
+    /// - In any other state, the connection only stores the credential. The resend at session
+    ///   establishment sends it.
+    ///
+    /// The send log goes to the output queue. [`Self::add_auth_logged`] returns it instead.
     ///
     /// # Errors
     ///
@@ -154,8 +168,31 @@ impl<T: Tokens> Connection<T> {
         scheme: JString,
         cred: SecretBytes,
         done: Option<T::Auth>,
-        _now: Millis,
+        now: Millis,
     ) -> Result<(), AddAuthError<T>> {
+        let added = self.add_auth_logged(scheme, cred, done, now)?;
+        self.out.push_log(added.log);
+        Ok(())
+    }
+
+    /// Registers an authentication entry as [`Self::add_auth`] does, and returns the send log to
+    /// the caller.
+    ///
+    /// The legacy C `zoo_add_auth` logs the send on the calling thread before it returns. A
+    /// driver uses this method to emit that log on the caller thread. The result also tells the
+    /// driver if a frame waits for a flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AddAuthError`] with the ZooKeeper error code. The error gives back the unused
+    /// completion token.
+    pub fn add_auth_logged(
+        &mut self,
+        scheme: JString,
+        cred: SecretBytes,
+        done: Option<T::Auth>,
+        _now: Millis,
+    ) -> Result<AuthAdded, AddAuthError<T>> {
         let state = self.core.state;
         let closed = self.compat.auth_reject_closed && state == State::Closed;
         if self.close.destroyed || state.code() < 0 || closed {
@@ -170,24 +207,22 @@ impl<T: Tokens> Connection<T> {
                 done,
             });
         }
-        // In the associating phase without SASL negotiation, the legacy C client transmits
-        // credentials immediately and subsequently re-sends them upon session finalization.
-        let send = state.is_connected()
-            || (state == State::Associating
-                && !self.cfg.sasl
-                && self.compat.auth_dup_while_associating);
+        // Only an established session sends the frame. Before that, the credential waits for
+        // the resend at session establishment, so the server gets it once.
+        let sent = state.is_connected();
         let entry = self.auth.list.len();
-        let frame = send.then(|| auth_out_frame(entry, &scheme, &cred));
+        let frame = sent.then(|| auth_out_frame(entry, &scheme, &cred));
         self.auth.list.push(AuthEntry { scheme, cred, done });
+        let mut log = None;
         if let Some(frame) = frame {
-            match self.compat.auth_insert {
-                AuthInsert::Priority => self.requests.push_priority(frame),
-                AuthInsert::Tail => self.requests.push_tail(frame),
-            }
+            self.requests.push_tail(frame);
+            self.auth.queued.push_back(entry);
             let server = self.current_server();
-            self.emit_log(LogSite::SendLastAuth, || vec![LogArg::Endpoint(server)]);
+            log = self
+                .log
+                .record(LogSite::AddAuthSend, || vec![LogArg::Endpoint(server)]);
         }
-        Ok(())
+        Ok(AuthAdded { sent, log })
     }
 
     /// Processes an inbound AUTH response (xid -4).
@@ -248,7 +283,13 @@ impl<T: Tokens> Connection<T> {
     /// the priority boundary in registration order, yielding reverse wire transmission (`auth_N`
     /// down to `auth_1`). Under `Forward`, entries are reversed prior to priority insertion to
     /// preserve sequential wire order.
+    ///
+    /// As in legacy C `send_auth_info`, the resend replaces each earlier request on this session.
+    /// Unsent authentication frames go away, and the recorded reply order restarts. Thus each
+    /// credential goes out once. A token stays on its entry, so it completes on the resend reply.
     pub(crate) fn queue_auth_resend(&mut self) {
+        self.requests.drop_untouched_auth();
+        self.auth_in_flight().clear();
         let mut frames: Vec<OutFrame> = self
             .auth
             .list
@@ -258,8 +299,19 @@ impl<T: Tokens> Connection<T> {
             .collect();
         // Priority insertions push earlier frames backward. Reversing the slice prior to insertion
         // guarantees that earlier credentials precede later ones on the outbound wire stream.
-        if matches!(self.compat.auth_resend, AuthResend::Forward) {
+        let forward = matches!(self.compat.auth_resend, AuthResend::Forward);
+        if forward {
             frames.reverse();
+        }
+        // The pending list follows the wire order of the resend. Each legacy C send_info_packet
+        // call links its frame at the same end as the send queue.
+        self.auth.queued.clear();
+        for i in 0..frames.len() {
+            if forward {
+                self.auth.queued.push_back(i);
+            } else {
+                self.auth.queued.push_front(i);
+            }
         }
         let count = frames.len();
         for f in frames {
@@ -300,12 +352,19 @@ impl<T: Tokens> Connection<T> {
     /// Updates internal authentication state and delivers completion events for a received reply.
     ///
     /// On server error, transitions state to `AuthFailed` (-113) and records diagnostic logging.
-    /// Returns `true` if an error barrier output was pushed to suspend the event loop.
+    /// A reply that matches no request only logs a warning. The state does not change and no
+    /// token completes. Returns `true` if the method pushes an error barrier output that suspends
+    /// the event loop.
     fn auth_apply_reply(&mut self, err: i32, entry: Option<usize>, barriers: bool) -> bool {
+        let Some((token, scheme)) = self.auth.take_reply(entry) else {
+            self.emit_log(LogSite::AuthReplyUnmatched, || {
+                vec![LogArg::I64(i64::from(err))]
+            });
+            return false;
+        };
         if err != 0 {
             self.set_state(State::AuthFailed);
         }
-        let (token, scheme) = self.auth.take_reply(entry);
         self.auth_log_result(err, scheme);
         let Some(token) = token else {
             return false;
@@ -400,6 +459,7 @@ mod tests {
     use crate::compat::Compat;
     use crate::config::{Config, DriverMode};
     use crate::hooks::{AllLevels, NoDefaultWatcher, Rng};
+    use crate::output::Stopped;
     use crate::state::Phase;
     use crate::teardown::test_support::response;
     use zk_jute::proto::AuthPacket;
@@ -517,6 +577,8 @@ mod tests {
     enum Ev {
         /// Emitted log message indicating scheme resolution.
         Scheme(LogSite, JString),
+        /// Warning for a reply with no recorded request, with its return code.
+        Unmatched(i64),
         /// Completion event containing tokens, return code, and barrier state.
         Auth(Vec<u32>, i32, bool),
         /// Thread synchronization lockpoint boundary.
@@ -543,6 +605,12 @@ mod tests {
                             a => panic!("unexpected args {a:?}"),
                         };
                         evs.push(Ev::Scheme(r.site, scheme));
+                    }
+                    Output::Log(r) if r.site == LogSite::AuthReplyUnmatched => {
+                        match r.args.as_slice() {
+                            [LogArg::I64(rc)] => evs.push(Ev::Unmatched(*rc)),
+                            a => panic!("unexpected args {a:?}"),
+                        }
                     }
                     Output::Auth {
                         tokens,
@@ -617,6 +685,29 @@ mod tests {
         run(c)
     }
 
+    /// Delivers a `ConnectResponse` and stops at the finalize lock point, before the resend. The
+    /// state is already `Connected` there.
+    fn respond_to_lockpoint(c: &mut Connection<Tk>) -> Stopped {
+        let body = response(30_000, 0x55, false);
+        let mut frame = i32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert_eq!(c.handle_read(&frame, Millis(0)).frames, 1);
+        let mut established = false;
+        loop {
+            while let Some(o) = c.poll_output() {
+                if let Output::Log(r) = o {
+                    established |= r.site == LogSite::SessionEstablished;
+                }
+            }
+            let stopped = c.take_stopped().unwrap();
+            if established {
+                assert_eq!(c.state(), State::Connected);
+                return stopped;
+            }
+            c.resume(stopped, Millis(0));
+        }
+    }
+
     /// Establishes transport connection and completes initial session finalization.
     fn establish(c: &mut Connection<Tk>, read_only: bool) -> Vec<Ev> {
         connect(c);
@@ -672,13 +763,11 @@ mod tests {
                 // Outbound packets are tracked in flight upon wire transmission rather than initial
                 // queue insertion.
                 assert!(c.auth.in_flight.is_empty());
-                let sends = state.is_connected() || (state == State::Associating && !sasl);
                 let logs = sites(&drain(&mut c));
-                if sends {
-                    // Priority insertion queues authentication packets ahead of standard pending
-                    // requests.
-                    assert_eq!(tx_schemes(&c), vec![Some(b"digest".to_vec()), None]);
-                    assert_eq!(logs, vec![LogSite::SendLastAuth], "{state:?}");
+                if state.is_connected() {
+                    // The frame goes to the tail, after earlier requests.
+                    assert_eq!(tx_schemes(&c), vec![None, Some(b"digest".to_vec())]);
+                    assert_eq!(logs, vec![LogSite::AddAuthSend], "{state:?}");
                 } else {
                     assert_eq!(c.requests.tx.len(), 1, "{state:?} sasl={sasl}");
                     assert!(logs.is_empty());
@@ -717,14 +806,27 @@ mod tests {
     }
 
     #[test]
-    fn add_auth_associating_with_dup_under_native() {
-        let mut compat = Compat::NATIVE;
-        compat.auth_dup_while_associating = true;
-        let mut c = conn(compat, false);
-        c.set_state(State::Associating);
-        add(&mut c, "a", 1).unwrap();
-        assert_eq!(tx_schemes(&c), vec![Some(b"a".to_vec())]);
-        assert!(c.auth.in_flight.is_empty());
+    fn add_auth_logged_returns_the_send_log() {
+        for compat in [Compat::LEGACY_C, Compat::NATIVE] {
+            let mut c = conn(compat, false);
+            c.set_state(State::Associating);
+            let r = c.add_auth_logged(JString::from("a"), SecretBytes::empty(), Some(1), Millis(0));
+            assert_eq!(
+                r.unwrap(),
+                AuthAdded {
+                    sent: false,
+                    log: None
+                }
+            );
+            c.set_state(State::Connected);
+            let r = c.add_auth_logged(JString::from("b"), SecretBytes::empty(), Some(2), Millis(0));
+            let added = r.unwrap();
+            assert!(added.sent);
+            assert_eq!(added.log.map(|r| r.site), Some(LogSite::AddAuthSend));
+            // The caller owns the log record, so the output queue does not hold a copy.
+            assert!(sites(&drain(&mut c)).is_empty());
+            assert_eq!(c.requests.tx.len(), 1);
+        }
     }
 
     #[test]
@@ -908,24 +1010,31 @@ mod tests {
         assert_eq!(c.auth.list.iter().filter(|e| e.done.is_some()).count(), 3);
     }
 
-    /// Validates that AUTH responses received with an empty credential list log a null scheme
-    /// identifier.
+    /// Validates that a reply with no recorded request takes the lock point, logs a warning and
+    /// changes nothing else.
     #[test]
-    fn legacy_reply_with_empty_list_logs_null_scheme() {
-        let mut c = conn(Compat::LEGACY_C, false);
-        c.set_state(State::Connected);
-        assert_eq!(c.on_auth_reply(0, Millis(0)), Flow::Stop);
-        drain(&mut c);
-        let stopped = c.take_stopped().unwrap();
-        c.resume(stopped, Millis(0));
-        let outs = drain(&mut c);
-        assert_eq!(outs.len(), 1);
-        match &outs[0] {
-            Output::Log(r) => {
-                assert_eq!(r.site, LogSite::AuthSchemeSucceeded);
-                assert_eq!(r.args, vec![LogArg::Str(JString::Null)]);
+    fn legacy_reply_with_no_request_is_ignored() {
+        for err in [0, rc::ZAUTHFAILED] {
+            let mut c = conn(Compat::LEGACY_C, false);
+            c.set_state(State::Connected);
+            three_entries(&mut c);
+            assert_eq!(c.on_auth_reply(err, Millis(0)), Flow::Stop);
+            assert!(matches!(drain(&mut c).as_slice(), [Output::AuthLockpoint]));
+            let stopped = c.take_stopped().unwrap();
+            c.resume(stopped, Millis(0));
+            let outs = drain(&mut c);
+            assert_eq!(outs.len(), 1);
+            match &outs[0] {
+                Output::Log(r) => {
+                    assert_eq!(r.site, LogSite::AuthReplyUnmatched);
+                    assert_eq!(r.args, vec![LogArg::I64(i64::from(err))]);
+                }
+                o => panic!("unexpected {o:?}"),
             }
-            o => panic!("unexpected {o:?}"),
+            assert_eq!(c.state(), State::Connected);
+            assert!(c.take_stopped().is_none());
+            assert!(!c.is_suspended());
+            assert_eq!(c.auth.list.iter().filter(|e| e.done.is_some()).count(), 3);
         }
     }
 
@@ -951,38 +1060,44 @@ mod tests {
         let outs = drain(&mut c);
         assert!(matches!(outs.last(),
             Some(Output::Auth { tokens, .. }) if tokens == &vec![2]));
-        // Responses matching no in-flight requests log scheme status without resolving tokens.
-        assert_eq!(c.on_auth_reply(0, Millis(0)), Flow::Continue);
-        assert_eq!(sites(&drain(&mut c)), vec![LogSite::AuthSchemeSucceeded]);
+        // A reply with no recorded request only logs a warning, even a rejection.
+        assert_eq!(c.on_auth_reply(rc::ZAUTHFAILED, Millis(0)), Flow::Continue);
+        assert_eq!(sites(&drain(&mut c)), vec![LogSite::AuthReplyUnmatched]);
+        assert_eq!(c.state(), State::Connected);
         assert!(c.auth.in_flight.is_empty());
         assert!(!c.is_suspended());
     }
 
     #[test]
-    fn priority_inserts_reply_in_wire_order() {
+    fn tail_inserts_reply_in_wire_order() {
         let mut c = conn(Compat::LEGACY_C, false);
         let _ = establish(&mut c, false);
         add(&mut c, "a", 1).unwrap();
+        plain_request(&mut c);
         add(&mut c, "b", 2).unwrap();
-        // Priority insertions push earlier frames backward in the transmission queue.
-        assert_eq!(send(&mut c), schemes(&["b", "a"]));
-        assert_eq!(c.auth.in_flight, VecDeque::from(vec![1, 0]));
+        // Each frame goes to the tail, so the wire order is the call order.
+        assert_eq!(
+            tx_schemes(&c),
+            vec![Some(b"a".to_vec()), None, Some(b"b".to_vec())]
+        );
+        let _ = send_some(&mut c, usize::MAX);
+        assert_eq!(c.auth.in_flight, VecDeque::from(vec![0, 1]));
         let first = reply(&mut c, 0);
         assert_eq!(
             first,
-            vec![Ev::Lockpoint, ok("b"), Ev::Auth(vec![2], 0, false)]
+            vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
         );
         let second = reply(&mut c, 0);
         assert_eq!(
             second,
-            vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
+            vec![Ev::Lockpoint, ok("b"), Ev::Auth(vec![2], 0, false)]
         );
-        // A reply matching no in-flight packet logs the default scheme without delivering tokens.
-        assert_eq!(reply(&mut c, 0), vec![Ev::Lockpoint, ok("a")]);
+        // A reply with no recorded request only logs a warning.
+        assert_eq!(reply(&mut c, 0), vec![Ev::Lockpoint, Ev::Unmatched(0)]);
+        assert_eq!(c.state(), State::Connected);
     }
 
-    /// Validates that priority insertion does not interrupt partially transmitted frames on the
-    /// wire.
+    /// Validates that a later frame does not interrupt a partly sent frame on the wire.
     #[test]
     fn a_partly_sent_packet_keeps_its_place() {
         let mut c = conn(Compat::LEGACY_C, false);
@@ -1001,25 +1116,94 @@ mod tests {
         assert_eq!(reply(&mut c, 0)[2], Ev::Auth(vec![2], 0, false));
     }
 
-    /// Validates that duplicate authentication transmissions resolve the associated token exactly
-    /// once.
+    /// Validates that a credential added while associating goes out once, on the resend.
     #[test]
-    fn a_duplicate_packet_completes_its_token_once() {
+    fn an_add_while_associating_goes_out_once() {
+        for compat in [Compat::LEGACY_C, Compat::NATIVE] {
+            let mut c = conn(compat, false);
+            connect(&mut c);
+            add(&mut c, "a", 1).unwrap();
+            assert!(c.requests.tx.is_empty());
+            let _ = respond(&mut c, false);
+            assert_eq!(send(&mut c), schemes(&["a"]));
+            assert_eq!(c.auth.in_flight, VecDeque::from(vec![0]));
+            let evs = reply(&mut c, 0);
+            assert!(
+                evs.ends_with(&[ok("a"), Ev::Auth(vec![1], 0, false)]),
+                "{evs:?}"
+            );
+        }
+    }
+
+    /// Validates that the resend drops an unsent frame from an add between the state change and
+    /// the resend, so the credential goes out once.
+    #[test]
+    fn the_resend_drops_an_unsent_frame() {
         let mut c = conn(Compat::LEGACY_C, false);
         connect(&mut c);
-        // Under legacy C semantics, associating state sends initial credentials, followed by
-        // retransmission during session finalization.
+        let stopped = respond_to_lockpoint(&mut c);
         add(&mut c, "a", 1).unwrap();
-        let _ = respond(&mut c, false);
-        assert_eq!(send(&mut c), schemes(&["a", "a"]));
-        assert_eq!(c.auth.in_flight, VecDeque::from(vec![0, 0]));
+        assert_eq!(tx_schemes(&c), schemes(&["a"]));
+        c.resume(stopped, Millis(0));
+        let _ = run(&mut c);
+        assert_eq!(send(&mut c), schemes(&["a"]));
+        assert_eq!(c.auth.in_flight, VecDeque::from(vec![0]));
         assert_eq!(
             reply(&mut c, 0),
             vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
         );
-        // Secondary responses for duplicate transmissions log resolution without emitting redundant
-        // completions.
-        assert_eq!(reply(&mut c, 0), vec![Ev::Lockpoint, ok("a")]);
+    }
+
+    /// Validates that a frame sent before the resend does not shift the reply order. As in legacy
+    /// C, the resend restarts the order, so the last reply matches no request.
+    #[test]
+    fn the_resend_restarts_the_reply_order() {
+        let mut c = conn(Compat::LEGACY_C, false);
+        connect(&mut c);
+        let stopped = respond_to_lockpoint(&mut c);
+        add(&mut c, "a", 1).unwrap();
+        assert_eq!(send(&mut c), schemes(&["a"]));
+        assert_eq!(c.auth.in_flight, VecDeque::from(vec![0]));
+        c.resume(stopped, Millis(0));
+        let _ = run(&mut c);
+        assert_eq!(send(&mut c), schemes(&["a"]));
+        assert_eq!(c.auth.in_flight, VecDeque::from(vec![0]));
+        assert_eq!(
+            reply(&mut c, 0),
+            vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
+        );
+        assert_eq!(reply(&mut c, 0), vec![Ev::Lockpoint, Ev::Unmatched(0)]);
+        assert_eq!(c.state(), State::Connected);
+    }
+
+    /// Validates the reply order when an early frame and a stored credential exist. As in legacy
+    /// C, each later reply applies to the next resent credential. The reply to the last resent
+    /// frame matches no request, so its rejection does not fail the session.
+    #[test]
+    fn an_early_frame_shifts_the_replies_of_other_credentials() {
+        let mut c = conn(Compat::LEGACY_C, false);
+        add(&mut c, "a", 1).unwrap();
+        connect(&mut c);
+        let stopped = respond_to_lockpoint(&mut c);
+        add(&mut c, "r", 2).unwrap();
+        assert_eq!(send(&mut c), schemes(&["r"]));
+        c.resume(stopped, Millis(0));
+        let _ = run(&mut c);
+        assert_eq!(send(&mut c), schemes(&["r", "a"]));
+        assert_eq!(c.auth.in_flight, VecDeque::from(vec![1, 0]));
+        assert_eq!(
+            reply(&mut c, 0),
+            vec![Ev::Lockpoint, ok("r"), Ev::Auth(vec![2], 0, false)]
+        );
+        assert_eq!(
+            reply(&mut c, 0),
+            vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
+        );
+        assert_eq!(
+            reply(&mut c, rc::ZAUTHFAILED),
+            vec![Ev::Lockpoint, Ev::Unmatched(i64::from(rc::ZAUTHFAILED))]
+        );
+        assert_eq!(c.state(), State::Connected);
     }
 
     #[test]
@@ -1028,13 +1212,13 @@ mod tests {
         let _ = establish(&mut c, false);
         add(&mut c, "a", 1).unwrap();
         add(&mut c, "b", 2).unwrap();
-        assert_eq!(send(&mut c), schemes(&["b", "a"]));
-        assert_eq!(reply(&mut c, 0)[2], Ev::Auth(vec![2], 0, false));
+        assert_eq!(send(&mut c), schemes(&["a", "b"]));
+        assert_eq!(reply(&mut c, 0)[2], Ev::Auth(vec![1], 0, false));
         // Failure to receive reply before socket loss triggers completion via teardown connection
         // loss.
         let _ = c.teardown(Cause::Eof, 0, Millis(0));
         let evs = run(&mut c);
-        assert!(evs.contains(&Ev::Auth(vec![1], rc::ZCONNECTIONLOSS, true)));
+        assert!(evs.contains(&Ev::Auth(vec![2], rc::ZCONNECTIONLOSS, true)));
         // Reconnected transports retransmit all registered credentials, where duplicate replies
         // yield no tokens.
         let _ = establish(&mut c, false);
@@ -1100,10 +1284,8 @@ mod tests {
         c.queue_auth_resend();
         assert!(send(&mut c).is_empty());
         assert!(c.auth.in_flight.is_empty());
-        c.requests
-            .tx
-            .retain(|f| !matches!(f.kind, FrameKind::Auth { .. }));
-        // Negotiation completion triggers finalization, flushing queued credentials to the wire.
+        // Negotiation completion triggers finalization. The resend drops the held frames, so each
+        // credential goes out once.
         let _ = c.start_finalize(Millis(0));
         let _ = run(&mut c);
         assert_eq!(send(&mut c), schemes(&["b", "a"]));

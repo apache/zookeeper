@@ -161,16 +161,37 @@ static struct zks_req *zks_req_new_multi(void_completion_t completion, const voi
     return r;
 }
 
+/*
+ * Fails every result slot of a multi that zoo_amulti does not submit. No reply arrives for
+ * such a multi, so each slot gets the return code, as in legacy C fail_multi_results.
+ */
+static int zks_fail_multi_results(int count, zoo_op_result_t *results, int rc)
+{
+    int i;
+    if (results != NULL) {
+        for (i = 0; i < count; i++) {
+            results[i].err = rc;
+            results[i].value = NULL;
+            results[i].stat = NULL;
+        }
+    }
+    return rc;
+}
+
 int zoo_amulti(zhandle_t *zh, int count, const zoo_op_t *ops, zoo_op_result_t *results,
                void_completion_t completion, const void *data)
 {
     zkrs_request rq = ZKRS_REQUEST_INIT(ZKRS_OP_MULTI);
     struct zks_req *r;
     int i;
+    int rc;
     ZKS_RETURN_IF_NO_HANDLE(zh, ZBADARGUMENTS);
-    /* Validates parameter bounds prior to mutating caller-provided result slots. */
-    if (count < 0 || (count > 0 && (ops == NULL || results == NULL))) {
+    /* A negative count fails before the slots change. Legacy C sends an empty multi. */
+    if (count < 0) {
         return ZBADARGUMENTS;
+    }
+    if (count > 0 && (ops == NULL || results == NULL)) {
+        return zks_fail_multi_results(count, results, ZBADARGUMENTS);
     }
     /* Bind caller supplied result buffer pointers from the operation descriptors. */
     for (i = 0; i < count && zks_multi_supported(ops[i].type); i++) {
@@ -189,7 +210,12 @@ int zoo_amulti(zhandle_t *zh, int count, const zoo_op_t *ops, zoo_op_result_t *r
     rq.ops = ops;
     rq.ops_len = i < count ? i + 1 : i;
     rq.count = count;
-    return zks_submit_prepared(zh, &rq, r);
+    /*
+     * A refused multi never calls the completion, so its slots get the return code here. An
+     * accepted multi keeps its slots, because the reply fills them.
+     */
+    rc = zks_submit_prepared(zh, &rq, r);
+    return rc == ZOK ? rc : zks_fail_multi_results(count, results, rc);
 }
 
 /*

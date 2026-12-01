@@ -94,7 +94,7 @@ use zk_jute::rc::{ZINVALIDSTATE, ZMARSHALLINGERROR, ZOK};
 use zk_proto::legacy::connect::{HostParseError, HostParseErrorKind, parse_servers};
 use zk_proto::{
     Action, AddAuthError, ClientId, Connection, EARLY_FRAME_MIN, FrameEncoder, HostSpec, LogArg,
-    LogRecord, LogSite, Millis, MultiOpRef, Request, SecretBytes, Stage, Stopped, SubmitError,
+    LogRecord, LogSite, Millis, MultiOpRef, Op, Request, SecretBytes, Stage, Stopped, SubmitError,
     Submitted,
 };
 
@@ -634,11 +634,23 @@ impl<T: DriverTokens> Shared<T> {
                 Some(conn) if !self.life.close_requested() || conn.is_closing() => {
                     send(conn, req, now)
                 }
-                _ => Err(SubmitError {
-                    stage: Stage::Enqueue,
-                    code: ZMARSHALLINGERROR,
-                    token: req.into().token,
-                }),
+                _ => {
+                    // Legacy C do_add_completion refuses a request on a closing handle with
+                    // ZINVALIDSTATE. Only zoo_amulti returns that code. The other calls report
+                    // ZMARSHALLINGERROR.
+                    let req = req.into();
+                    let (stage, code) = if matches!(req.op, Op::Multi { .. } | Op::MultiRead { .. })
+                    {
+                        (Stage::Validate, ZINVALIDSTATE)
+                    } else {
+                        (Stage::Enqueue, ZMARSHALLINGERROR)
+                    };
+                    Err(SubmitError {
+                        stage,
+                        code,
+                        token: req.token,
+                    })
+                }
             }
         };
         if result.is_ok() {
@@ -647,8 +659,10 @@ impl<T: DriverTokens> Shared<T> {
         result
     }
 
-    /// Enqueues client authentication credentials and wakes the reactor thread to initiate
-    /// exchange.
+    /// Enqueues client authentication credentials and wakes the reactor thread to send them.
+    ///
+    /// As in `zoo_add_auth`, the caller thread receives the send log through `ob`. The reactor
+    /// thread writes the request to the socket.
     ///
     /// # Errors
     ///
@@ -658,19 +672,18 @@ impl<T: DriverTokens> Shared<T> {
         scheme: JString,
         cred: SecretBytes,
         done: Option<T::Auth>,
+        ob: &mut Outbox<T>,
     ) -> Result<(), AddAuthError<T>> {
         let now = self.env.clock.now();
-        let result = self.core.lock(&mut Unlocked::new_at_entry()).add_auth_or(
-            scheme,
-            cred,
-            done,
-            now,
-            ZINVALIDSTATE,
-        );
-        if result.is_ok() {
-            self.waker.wake();
+        let added = self
+            .core
+            .lock(&mut Unlocked::new_at_entry())
+            .add_auth_logged_or(scheme, cred, done, now, ZINVALIDSTATE)?;
+        if let Some(rec) = added.log {
+            ob.push(Item::Log(rec));
         }
-        result
+        self.waker.wake();
+        Ok(())
     }
 
     /// Parses and applies a new ensemble connection string, resolving endpoints and rebalancing.
@@ -1929,6 +1942,24 @@ mod tests {
         let err = s.submit(exists(7)).err().unwrap();
         assert_eq!(err.code, ZMARSHALLINGERROR);
         assert_eq!(err.token.id(), 7);
+        assert!(!readable(&s));
+    }
+
+    /// A multi on a closing handle fails validation with `ZINVALIDSTATE`, as legacy C
+    /// `zoo_amulti` does.
+    #[test]
+    fn multi_after_a_close_request_fails_with_invalid_state() {
+        let (s, _host) = handle();
+        assert!(s.life.request_close());
+        for (id, op) in [
+            (8, Op::Multi { ops: Vec::new() }),
+            (9, Op::MultiRead { ops: Vec::new() }),
+        ] {
+            let err = s.submit(Request { op, ..exists(id) }).err().unwrap();
+            assert_eq!(err.stage, Stage::Validate);
+            assert_eq!(err.code, ZINVALIDSTATE);
+            assert_eq!(err.token.id(), id);
+        }
         assert!(!readable(&s));
     }
 

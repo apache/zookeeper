@@ -467,6 +467,53 @@ static void log_session(const char *host, ZooLogLevel level, const char *label)
 }
 
 /*
+ * Checks the request xids in the DEBUG send lines of two handles. Each handle
+ * starts its xids at 1. A call that fails validation also uses an xid, so the
+ * good request on handle `a` gets 0x2.
+ */
+static void log_xids(const char *host)
+{
+    FILE *f = tmpfile();
+    zhandle_t *a;
+    zhandle_t *b;
+    int bad = ZOK;
+    int xid_a;
+    int xid_b;
+
+    if (f == NULL) {
+        CHECK(0, "tmpfile: %s", strerror(errno));
+        return;
+    }
+    zoo_set_log_stream(f);
+    logLevel = ZOO_LOG_LEVEL_DEBUG;
+    a = zookeeper_init(host, noop_watcher, 10000, NULL, NULL, 0);
+    b = zookeeper_init(host, noop_watcher, 10000, NULL, NULL, 0);
+    CHECK(a != NULL && b != NULL, "zookeeper_init failed");
+    if (a != NULL && b != NULL) {
+        bad = zoo_aexists(a, "xid-bad", 0, noop_stat, NULL);
+        CHECK(zoo_aexists(a, "/xid-a", 0, noop_stat, NULL) == ZOK, "zoo_aexists a failed");
+        CHECK(zoo_aexists(b, "/xid-b", 0, noop_stat, NULL) == ZOK, "zoo_aexists b failed");
+    }
+    if (a != NULL) {
+        zookeeper_close(a);
+    }
+    if (b != NULL) {
+        zookeeper_close(b);
+    }
+    logLevel = ZOO_LOG_LEVEL_INFO;
+    fflush(f);
+    xid_a = count_lines(f, "Sending request xid=0x2 for path [/xid-a]");
+    xid_b = count_lines(f, "Sending request xid=0x1 for path [/xid-b]");
+    printf("xids: bad=%d a=%s b=%s\n", bad, xid_a == 1 ? "0x2" : "other",
+           xid_b == 1 ? "0x1" : "other");
+    CHECK(bad == ZBADARGUMENTS, "invalid path returned %d", bad);
+    CHECK(xid_a == 1, "handle a did not send xid 0x2");
+    CHECK(xid_b == 1, "handle b did not send xid 0x1");
+    zoo_set_log_stream(NULL);
+    fclose(f);
+}
+
+/*
  * Verifies that every internal log site observes direct mutations to the shared
  * `logLevel` variable without caching.
  */
@@ -477,6 +524,7 @@ static int run_logging(const char *host)
     log_session(host, ZOO_LOG_LEVEL_INFO, "level INFO");
     log_session(host, ZOO_LOG_LEVEL_DEBUG, "level DEBUG");
     logLevel = ZOO_LOG_LEVEL_INFO;
+    log_xids(host);
     return 0;
 }
 

@@ -17,21 +17,20 @@
  */
 
 /*
- * Multi-operation response deserialization and synchronous error propagation
- * deviations. Mode: DEV.
+ * Multi-operation response handling and synchronous waiter cancellation.
+ * Mode: DEV.
+ *
+ * Invariants:
+ * - ZOO_CONTAINER creation inside a multi batch. The server answers a
+ *   container sub-operation with a ZOO_CREATE2_OP result that has a trailing
+ *   Stat. Both libraries decode it and set results[i].value as for a standard
+ *   create sub-operation.
+ * - Synchronous zoo_multi that fails due to connection teardown or handle
+ *   close while in flight. Both libraries set every results[i].err to the
+ *   return code and set value and stat to NULL, as legacy C
+ *   cleanup_failed_multi does.
  *
  * Deviations verified:
- * - ZOO_CONTAINER creation inside a multi batch. The server responds
- *   to container sub-operations with a ZOO_CREATE2_OP response header (which
- *   includes a trailing Stat record). Legacy C dispatches deserialization based
- *   on the request opcode (ZOO_CREATE_OP) rather than the wire response type,
- *   failing to consume the Stat payload and desynchronizing or aborting in
- *   deserialize_multi. The Rust drop-in dispatches on the wire response header
- *   type and populates results[i].value identically to standard create sub-ops.
- * - Synchronous zoo_multi failing due to connection teardown or handle
- *   close while in flight. Legacy C returns the error code while leaving
- *   results[i].err unmodified; the Rust drop-in populates every results[i].err
- *   with the overall failure code.
  * - Thread cancellation while blocked in synchronous zoo_multi: the Rust
  *   drop-in releases the waiter reference via its pthread cancellation cleanup
  *   handler without writing to the caller's results array after cancellation,
@@ -222,14 +221,16 @@ static int child_cancel(void)
     return rc == ZOK ? 0 : 4;
 }
 
+/* Both libraries fail every result slot of a multi that a teardown ends. */
 static void check_mul05(const char *what, const struct multi_job *j)
 {
-    int filled = j->res[0].err == j->rc && j->res[1].err == j->rc;
-    int untouched = j->res[0].err == UNTOUCHED && j->res[1].err == UNTOUCHED;
-    zkc_dev("MUL-05",
-            j->rc != ZOK && (zkc_is_rust() ? filled : untouched),
-            "%s: rc=%s results[].err=%d,%d (legacy: untouched; rust: rc)",
-            what, zkc_rc(j->rc), j->res[0].err, j->res[1].err);
+    int filled = j->res[0].err == j->rc && j->res[1].err == j->rc &&
+                 j->res[0].value == NULL && j->res[1].stat == NULL;
+    zkc_dev("MUL-05", j->rc != ZOK && filled,
+            "%s: rc=%s results[].err=%d,%d value=%s stat=%s (want: rc, NULL)",
+            what, zkc_rc(j->rc), j->res[0].err, j->res[1].err,
+            j->res[0].value == NULL ? "NULL" : "set",
+            j->res[1].stat == NULL ? "NULL" : "set");
 }
 
 int main(int argc, char **argv)
@@ -246,15 +247,13 @@ int main(int argc, char **argv)
     /* Execute container create child scenarios first before opening parent handles. */
     g_with_child = 0;
     res = zkc_child("MUL-07 container create alone", child_container, 20000);
-    zkc_dev("MUL-07", (strcmp(res, "exit:0") == 0) == rust,
-            "container create alone: %s (legacy: a crash or a wrong result;"
-            " rust: exit:0)", res);
+    zkc_dev("MUL-07", strcmp(res, "exit:0") == 0,
+            "container create alone: %s (want: exit:0)", res);
     g_with_child = 1;
     res = zkc_child("MUL-07 container create then create", child_container,
                     20000);
-    zkc_dev("MUL-07", (strcmp(res, "exit:0") == 0) == rust,
-            "container create then create: %s (legacy: a crash or a wrong"
-            " result; rust: exit:0)", res);
+    zkc_dev("MUL-07", strcmp(res, "exit:0") == 0,
+            "container create then create: %s (want: exit:0)", res);
 
     /* Run the cancellation subprocess before starting the parent proxy instance. */
     res = zkc_child("CAN-03 cancel a zoo_multi waiter", child_cancel, 15000);

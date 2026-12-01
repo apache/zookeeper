@@ -149,7 +149,9 @@ impl<T: Tokens> Connection<T> {
     /// - Wire dispatch (`Checked::Send`) acquires the next sequential transaction identifier
     ///   (`xid`), formats the wire frame via `body_frame`, enqueues onto `tx`, appends a `Pending`
     ///   record to the FIFO, and emits audit logs. Returns `Submitted::Queued { xid }`.
-    /// - Rejections preserve queue state without consuming transaction IDs.
+    /// - Rejections preserve queue state. When `compat.xid_per_call` is set, each call uses an xid
+    ///   before the gates, so rejections and local removals also use one. Otherwise only a queued
+    ///   request uses an xid.
     ///
     /// # Errors
     ///
@@ -263,6 +265,9 @@ impl<T: Tokens> Connection<T> {
             route,
             defect,
         } = req;
+        // Legacy C takes the xid in the request header initializer, before any check. So a call
+        // that fails, or a local watch removal, also uses an xid of the handle.
+        let early_xid = self.compat.xid_per_call.then(|| self.requests.next_xid());
         let gate = if op.is_native_only() && !self.compat.native_ops {
             Some((Stage::NotEnabled, ZUNIMPLEMENTED))
         } else if self
@@ -290,9 +295,9 @@ impl<T: Tokens> Connection<T> {
                 });
             }
         };
-        // Transaction identifiers are allocated strictly after successful validation to avoid gaps,
-        // synchronizing transmission buffer ordering with FIFO queue tracking.
-        let xid = self.requests.next_xid();
+        // Without per-call xids, a request takes its xid only after validation, so the native
+        // sequence has no gaps. Both rules keep the xid order equal to the queue order.
+        let xid = early_xid.unwrap_or_else(|| self.requests.next_xid());
         let frame = Self::body_frame(xid, prepared.op_type, prepared.body, prepared.framed);
         self.requests
             .push_tail(OutFrame::plain(FrameKind::Request { xid }, frame));
@@ -328,8 +333,11 @@ impl<T: Tokens> Connection<T> {
     /// 6. Binary Jute serialization and memory allocation.
     ///
     /// Failure mapping:
-    /// - Sub-operation semantic defects and serialization failures yield `Stage::Enqueue` with
+    /// - Input defects and serialization failures yield `Stage::Enqueue` with
     ///   `ZMARSHALLINGERROR`.
+    /// - A multi sub-operation path or state failure yields `Stage::Validate` with its own code.
+    /// - A closing handle rejects a multi with `Stage::Validate` and `ZINVALIDSTATE`, and other
+    ///   operations with `Stage::Enqueue` and `ZMARSHALLINGERROR`.
     /// - Unimplemented opcodes yield `Stage::Validate` with `ZUNIMPLEMENTED`.
     /// - Pre-admission checks yield `Stage::Validate` with respective error codes.
     /// - Local-only watch deregistrations return `Checked::Local`.
@@ -341,6 +349,7 @@ impl<T: Tokens> Connection<T> {
     ) -> Result<Checked<T::Watcher>, Rejected> {
         // Individual operation helpers execute validation rows 1 through 5 and encode payloads.
         // Input defects and closing barriers in row 6 are evaluated subsequently.
+        let multi = matches!(op, Op::Multi { .. } | Op::MultiRead { .. });
         let prepared = match op {
             Op::Create {
                 path,
@@ -406,8 +415,17 @@ impl<T: Tokens> Connection<T> {
             Op::GetAllChildrenNumber { path } => self.submit_children_count(path),
             Op::WhoAmI => self.submit_who_am_i(),
         }?;
-        if defect.any() || self.close.closing {
+        if defect.any() {
             return Err(MARSHAL);
+        }
+        // Legacy C do_add_completion refuses a request on a closing handle with ZINVALIDSTATE.
+        // Only zoo_amulti returns that code. The other calls report ZMARSHALLINGERROR.
+        if self.close.closing {
+            return Err(if multi {
+                validate(ZINVALIDSTATE)
+            } else {
+                MARSHAL
+            });
         }
         Ok(Checked::Send(prepared))
     }
@@ -899,10 +917,12 @@ impl<T: Tokens> Connection<T> {
     ///   set immediately aborts with `ZUNIMPLEMENTED` and emits `LogSite::MultiUnimplemented`.
     ///   Legacy write transactions permit opcodes `{1, 19, 2, 5, 13}`; native mode adds `15` and
     ///   `21`.
-    /// - Path syntax errors, session state failures, or input defects on individual sub-operations
-    ///   yield `Stage::Enqueue` with `ZMARSHALLINGERROR` after the full opcode scan completes.
-    /// - Unrecoverable session states reject even empty multi-transactions with `ZMARSHALLINGERROR`
-    ///   to prevent synchronous callers from blocking indefinitely on uncompleted empty batches.
+    /// - The first sub-operation that fails sets the result, as in legacy C `zoo_amulti`. A bad
+    ///   path gives `Stage::Validate` with `ZBADARGUMENTS`. An unrecoverable session gives
+    ///   `Stage::Validate` with `ZINVALIDSTATE`. An input defect or an allocation failure gives
+    ///   `Stage::Enqueue` with `ZMARSHALLINGERROR`. The opcode scan still runs to the end.
+    /// - An unrecoverable session also rejects an empty multi with `ZINVALIDSTATE`. No later
+    ///   teardown completes such a request, so a synchronous caller would wait forever.
     /// - Returns the serialized payload buffer (prefixed with a [`REQUEST_HEAD_LEN`] header
     ///   reservation for in-place framing) alongside the sequence of sub-operation wire opcodes.
     /// - Shared between owned and borrowed sub-operation representations to guarantee identical
@@ -929,7 +949,7 @@ impl<T: Tokens> Connection<T> {
         body.resize(REQUEST_HEAD_LEN, 0);
         // Matches C client behavior by scanning all sub-operations to allow subsequent unsupported
         // opcodes to trigger ZUNIMPLEMENTED.
-        let mut failed = false;
+        let mut failure = None;
         for op in ops {
             let op_type = op.op_type();
             if !op.allowed(self, read) {
@@ -939,15 +959,16 @@ impl<T: Tokens> Connection<T> {
                 return Err(validate(ZUNIMPLEMENTED));
             }
             types.push(op_type);
-            if !failed && !op.append(self, &mut body) {
-                failed = true;
+            if failure.is_none() {
+                failure = op.append(self, &mut body).err();
             }
         }
-        // Unrecoverable session states invalidate transaction submission, even when empty.
-        if failed
-            || self.core.state.is_unrecoverable()
-            || body.try_reserve_exact(MULTI_HEADER_LEN).is_err()
-        {
+        if let Some(rejected) = failure {
+            return Err(rejected);
+        }
+        // An unrecoverable session also rejects an empty multi.
+        self.submit_check_state()?;
+        if body.try_reserve_exact(MULTI_HEADER_LEN).is_err() {
             return Err(MARSHAL);
         }
         multi::encode_end(&mut body);
@@ -989,11 +1010,11 @@ impl<T: Tokens> Connection<T> {
 
     /// Validates an individual multi-transaction sub-operation and serializes its header and record
     /// into the output buffer.
-    fn submit_multi_append(&self, op: MultiOp, out: &mut Vec<u8>) -> bool {
+    fn submit_multi_append(&self, op: MultiOp, out: &mut Vec<u8>) -> Result<(), Rejected> {
         let op_type = op.op_type();
         // Sub-operation fields are moved directly into serialized records without secondary
         // copying.
-        match op {
+        let ok = match op {
             MultiOp::Create {
                 path,
                 data,
@@ -1003,9 +1024,7 @@ impl<T: Tokens> Connection<T> {
                 defect,
                 ..
             } => {
-                let Some(path) = self.multi_path(path, mode, defect) else {
-                    return false;
-                };
+                let path = self.multi_path(path, mode, defect)?;
                 if op_type == opcode::CREATE_TTL {
                     check_ttl(mode, ttl).is_ok()
                         && append(
@@ -1036,15 +1055,17 @@ impl<T: Tokens> Connection<T> {
                 path,
                 version,
                 defect,
-            } => self
-                .multi_path(path, 0, defect)
-                .is_some_and(|path| append(op_type, &DeleteRequest { path, version }, out)),
+            } => {
+                let path = self.multi_path(path, 0, defect)?;
+                append(op_type, &DeleteRequest { path, version }, out)
+            }
             MultiOp::SetData {
                 path,
                 data,
                 version,
                 defect,
-            } => self.multi_path(path, 0, defect).is_some_and(|path| {
+            } => {
+                let path = self.multi_path(path, 0, defect)?;
                 append(
                     op_type,
                     &SetDataRequest {
@@ -1054,31 +1075,33 @@ impl<T: Tokens> Connection<T> {
                     },
                     out,
                 )
-            }),
+            }
             MultiOp::Check {
                 path,
                 version,
                 defect,
-            } => self
-                .multi_path(path, 0, defect)
-                .is_some_and(|path| append(op_type, &CheckVersionRequest { path, version }, out)),
-            MultiOp::GetData { path } => self
-                .multi_path(path, 0, InputDefect::default())
-                .is_some_and(|path| append(op_type, &GetDataRequest { path, watch: false }, out)),
-            MultiOp::GetChildren { path } => self
-                .multi_path(path, 0, InputDefect::default())
-                .is_some_and(|path| {
-                    append(op_type, &GetChildrenRequest { path, watch: false }, out)
-                }),
+            } => {
+                let path = self.multi_path(path, 0, defect)?;
+                append(op_type, &CheckVersionRequest { path, version }, out)
+            }
+            MultiOp::GetData { path } => {
+                let path = self.multi_path(path, 0, InputDefect::default())?;
+                append(op_type, &GetDataRequest { path, watch: false }, out)
+            }
+            MultiOp::GetChildren { path } => {
+                let path = self.multi_path(path, 0, InputDefect::default())?;
+                append(op_type, &GetChildrenRequest { path, watch: false }, out)
+            }
             MultiOp::Other { .. } => false,
-        }
+        };
+        marshalled(ok)
     }
 
     /// Validates and serializes a borrowed sub-operation reference directly into the transaction
     /// output stream.
-    fn multi_ref_append(&self, op: &MultiOpRef<'_>, out: &mut Vec<u8>) -> bool {
+    fn multi_ref_append(&self, op: &MultiOpRef<'_>, out: &mut Vec<u8>) -> Result<(), Rejected> {
         let op_type = op.op_type();
-        match *op {
+        let ok = match *op {
             MultiOpRef::Create {
                 path,
                 data,
@@ -1088,12 +1111,10 @@ impl<T: Tokens> Connection<T> {
                 defect,
                 ..
             } => {
-                let Some(server) = self.multi_ref_path(path, mode, defect) else {
-                    return false;
-                };
+                let server = self.multi_ref_path(path, mode, defect)?;
                 let tail = if op_type == opcode::CREATE_TTL {
                     if check_ttl(mode, ttl).is_err() {
-                        return false;
+                        return Err(MARSHAL);
                     }
                     DataTail::CreateTtl {
                         acl,
@@ -1110,7 +1131,8 @@ impl<T: Tokens> Connection<T> {
                 data,
                 version,
                 defect,
-            } => self.multi_ref_path(path, 0, defect).is_some_and(|server| {
+            } => {
+                let server = self.multi_ref_path(path, 0, defect)?;
                 append_data(
                     op_type,
                     Some(&server),
@@ -1118,7 +1140,7 @@ impl<T: Tokens> Connection<T> {
                     DataTail::SetData { version },
                     out,
                 )
-            }),
+            }
             MultiOpRef::Delete {
                 path,
                 version,
@@ -1128,40 +1150,54 @@ impl<T: Tokens> Connection<T> {
                 path,
                 version,
                 defect,
-            } => self.multi_ref_path(path, 0, defect).is_some_and(|server| {
+            } => {
+                let server = self.multi_ref_path(path, 0, defect)?;
                 let record = VersionRecord {
                     path: &server,
                     version,
                 };
                 append_with(op_type, record.encoded_len(), out, |o| record.encode(o))
-            }),
+            }
             MultiOpRef::Other { .. } => false,
-        }
+        };
+        marshalled(ok)
     }
 
-    /// Validates path syntax and state readiness for a borrowed sub-operation without unnecessary
-    /// allocation.
+    /// Checks a borrowed sub-operation in the legacy C `Request_path_init` order: path, then
+    /// session state, then input defects.
     fn multi_ref_path<'p>(
         &self,
         path: Option<&'p [u8]>,
         mode: i32,
         defect: InputDefect,
-    ) -> Option<Cow<'p, [u8]>> {
-        let server = self.server_path_raw(path?, mode).ok()?;
-        if self.core.state.is_unrecoverable() || defect.any() {
-            return None;
-        }
-        Some(server)
+    ) -> Result<Cow<'p, [u8]>, Rejected> {
+        let raw = path.ok_or(validate(ZBADARGUMENTS))?;
+        let server = self.server_path_raw(raw, mode).map_err(validate)?;
+        self.multi_check(defect)?;
+        Ok(server)
     }
 
-    /// Validates path syntax and session state for an owned sub-operation, returning the
+    /// Checks an owned sub-operation in the same order as `multi_ref_path` and returns the
     /// server side path.
-    fn multi_path(&self, path: PathIn, mode: i32, defect: InputDefect) -> Option<JString> {
-        let server = self.server_path_owned(path, mode).ok()?;
-        if self.core.state.is_unrecoverable() || defect.any() {
-            return None;
+    fn multi_path(
+        &self,
+        path: PathIn,
+        mode: i32,
+        defect: InputDefect,
+    ) -> Result<JString, Rejected> {
+        let server = self.server_path_owned(path, mode).map_err(validate)?;
+        self.multi_check(defect)?;
+        Ok(JString::Bytes(server))
+    }
+
+    /// Rejects a sub-operation on an unrecoverable session with `ZINVALIDSTATE`, and a defective
+    /// input with `ZMARSHALLINGERROR`.
+    fn multi_check(&self, defect: InputDefect) -> Result<(), Rejected> {
+        self.submit_check_state()?;
+        if defect.any() {
+            return Err(MARSHAL);
         }
-        Some(JString::Bytes(server))
+        Ok(())
     }
 
     /// Executes path validation and session state verification for a single-path operation.
@@ -1351,8 +1387,8 @@ fn join_native<'p>(chroot: Option<&[u8]>, raw: &'p [u8], mode: i32) -> Result<Co
         None => None,
         Some(c) => Some(core::str::from_utf8(c).map_err(|_| ZBADARGUMENTS)?),
     };
-    // Sequential node creation at root "/" under a chroot is prohibited as it would escape the
-    // chroot namespace.
+    // The native client rejects a sequential create of "/" under a chroot. Legacy C sends
+    // "<chroot>/" and creates a child of the chroot. The native rule is stricter on purpose.
     let effective = root.is_some_and(|r| r.len() > 1);
     if effective && sequential && client == "/" {
         return Err(ZBADARGUMENTS);
@@ -1519,6 +1555,11 @@ fn wire_buffer(b: &[u8]) -> (i32, &[u8]) {
     (len, b.get(..n).unwrap_or(b))
 }
 
+/// Maps a failed sub-operation serialization to `MARSHAL`.
+fn marshalled(ok: bool) -> Result<(), Rejected> {
+    if ok { Ok(()) } else { Err(MARSHAL) }
+}
+
 /// Appends the sub-operation header and serialized record, returning `false` if memory allocation
 /// fails.
 fn append<R: Record>(op_type: i32, record: &R, out: &mut Vec<u8>) -> bool {
@@ -1563,9 +1604,9 @@ pub(crate) trait SubOp {
     fn op_type(&self) -> i32;
     /// Verifies whether the sub-operation is permitted under the active connection profile.
     fn allowed<T: Tokens>(&self, conn: &Connection<T>, read: bool) -> bool;
-    /// Serializes the sub-operation into the target buffer, returning `false` on check or
-    /// allocation failure.
-    fn append<T: Tokens>(self, conn: &Connection<T>, out: &mut Vec<u8>) -> bool;
+    /// Checks the sub-operation and serializes it into the target buffer. The error gives the
+    /// stage and the return code of the first failed check.
+    fn append<T: Tokens>(self, conn: &Connection<T>, out: &mut Vec<u8>) -> Result<(), Rejected>;
 }
 
 impl SubOp for MultiOp {
@@ -1577,7 +1618,7 @@ impl SubOp for MultiOp {
         conn.submit_multi_allowed(self, read)
     }
 
-    fn append<T: Tokens>(self, conn: &Connection<T>, out: &mut Vec<u8>) -> bool {
+    fn append<T: Tokens>(self, conn: &Connection<T>, out: &mut Vec<u8>) -> Result<(), Rejected> {
         conn.submit_multi_append(self, out)
     }
 }
@@ -1591,7 +1632,7 @@ impl SubOp for &MultiOpRef<'_> {
         conn.multi_ref_allowed(self, read)
     }
 
-    fn append<T: Tokens>(self, conn: &Connection<T>, out: &mut Vec<u8>) -> bool {
+    fn append<T: Tokens>(self, conn: &Connection<T>, out: &mut Vec<u8>) -> Result<(), Rejected> {
         conn.multi_ref_append(self, out)
     }
 }
@@ -1864,12 +1905,12 @@ mod tests {
     }
 
     #[test]
-    fn row4_sub_op_failures_are_enqueue_errors() {
+    fn row4_sub_op_failures_keep_their_codes() {
         let mut c = legacy();
         let bad_path = vec![mdelete(lp("/a")), mcheck(PathIn::Legacy(None))];
         assert_eq!(
             fails(&mut c, Op::Multi { ops: bad_path }, InputDefect::default()),
-            ENQUEUE
+            VALIDATE_BAD
         );
         let defect = vec![MultiOp::SetData {
             path: lp("/a"),
@@ -1890,8 +1931,12 @@ mod tests {
         );
         c.set_state(State::ExpiredSession);
         assert_eq!(
-            fails(&mut c, Op::Multi { ops: ok }, InputDefect::default()),
-            ENQUEUE
+            fails(
+                &mut c,
+                Op::Multi { ops: ok.clone() },
+                InputDefect::default()
+            ),
+            VALIDATE_STATE
         );
         assert!(logs(&mut c).is_empty());
         assert_untouched(&c);
@@ -1903,11 +1948,28 @@ mod tests {
                 Op::Multi { ops: Vec::new() },
                 InputDefect::default()
             ),
-            ENQUEUE
+            VALIDATE_STATE
         );
         assert_untouched(&c);
+        // A closing handle rejects a multi with ZINVALIDSTATE, even an empty one. A bad path
+        // still comes first.
         c.set_state(State::Connected);
-        assert_eq!(queued(&mut c, Op::Multi { ops: Vec::new() }), 1);
+        c.close.closing = true;
+        for ops in [Vec::new(), ok] {
+            assert_eq!(
+                fails(&mut c, Op::Multi { ops }, InputDefect::default()),
+                VALIDATE_STATE
+            );
+        }
+        let bad = vec![mdelete(lp("bad"))];
+        assert_eq!(
+            fails(&mut c, Op::Multi { ops: bad }, InputDefect::default()),
+            VALIDATE_BAD
+        );
+        assert_untouched(&c);
+        c.close.closing = false;
+        // Each of the eight rejected calls uses one xid, as legacy C get_xid does.
+        assert_eq!(queued(&mut c, Op::Multi { ops: Vec::new() }), 9);
     }
 
     #[test]
@@ -2173,8 +2235,14 @@ mod tests {
         let c = chrooted(Compat::LEGACY_C);
         assert_eq!(c.server_path(&lp("/x"), 0), Ok(b"/app/x".to_vec()));
         assert_eq!(c.server_path(&lp("/"), 0), Ok(b"/app".to_vec()));
-        assert_eq!(c.server_path(&lp("/"), 2), Err(ZBADARGUMENTS));
-        assert_eq!(c.server_path(&lp("x"), 0), Err(ZBADARGUMENTS));
+        // A sequential create of the client root stays inside the chroot.
+        for mode in [2, 3, 6] {
+            assert_eq!(c.server_path(&lp("/"), mode), Ok(b"/app/".to_vec()));
+        }
+        for bad in ["x", "", "2", "2/x", "x/y"] {
+            assert_eq!(c.server_path(&lp(bad), 0), Err(ZBADARGUMENTS), "{bad:?}");
+            assert_eq!(c.server_path(&lp(bad), 2), Err(ZBADARGUMENTS), "{bad:?}");
+        }
         assert_eq!(c.server_path(&PathIn::Legacy(None), 0), Err(ZBADARGUMENTS));
         assert_eq!(legacy().server_path(&lp("/x/"), 2), Ok(b"/x/".to_vec()));
     }
@@ -2331,10 +2399,9 @@ mod tests {
         let r = c.encode_multi(ops, false);
         assert_eq!(r, Err(validate(ZUNIMPLEMENTED)));
         assert_eq!(logs(&mut c).len(), 1);
-        // Syntax defects among recognized opcodes fail with ZMARSHALLINGERROR following completion
-        // of the type scan.
+        // A bad sub-operation path fails with ZBADARGUMENTS after the type scan.
         let ops = vec![mcheck(lp("/a")), mdelete(lp("bad")), mcheck(lp("/c"))];
-        assert_eq!(c.encode_multi(ops, false), Err(MARSHAL));
+        assert_eq!(c.encode_multi(ops, false), Err(validate(ZBADARGUMENTS)));
         assert!(logs(&mut c).is_empty());
         // Legacy compatibility profiles reject create2 and createTTL opcodes within transactions.
         let ttl = MultiOp::Create {
@@ -2811,21 +2878,30 @@ mod tests {
     }
 
     #[test]
-    fn rejected_early_requests_draw_no_xid() {
+    fn rejected_early_requests_follow_the_xid_rule() {
         let value = big();
-        let mut c = legacy();
-        let enc = c.frame_encoder();
-        c.close.closing = true;
-        for op in data_ops("/a", JBuffer::Null) {
-            let (used, got) = early_outcome(&mut c, &enc, op, InputDefect::default(), &value);
-            assert!(used);
-            assert!(got.is_err());
-            assert_untouched(&c);
+        for per_call in [true, false] {
+            let mut compat = Compat::LEGACY_C;
+            compat.xid_per_call = per_call;
+            let mut c = conn_with(Config::legacy(30_000), compat);
+            let enc = c.frame_encoder();
+            c.close.closing = true;
+            let mut rejected = 0;
+            for op in data_ops("/a", JBuffer::Null) {
+                let (used, got) = early_outcome(&mut c, &enc, op, InputDefect::default(), &value);
+                assert!(used);
+                assert!(got.is_err());
+                assert_untouched(&c);
+                rejected += 1;
+            }
+            c.close.closing = false;
+            let mut fresh = conn_with(Config::legacy(30_000), compat);
+            let op = || data_ops("/a", JBuffer::from(&b"v"[..])).remove(0);
+            // A per-call xid rule uses one xid for each rejected call. Otherwise the rejected
+            // calls use no xid.
+            let gap = if per_call { rejected } else { 0 };
+            assert_eq!(queued(&mut c, op()), queued(&mut fresh, op()) + gap);
         }
-        c.close.closing = false;
-        let mut fresh = legacy();
-        let op = || data_ops("/a", JBuffer::from(&b"v"[..])).remove(0);
-        assert_eq!(queued(&mut c, op()), queued(&mut fresh, op()));
     }
 
     /// Converts an owned `MultiOp` into a borrowed `MultiOpRef` view for zero-copy submission
@@ -3010,9 +3086,9 @@ mod tests {
             // Verifies rejection across null paths, invalid syntax, input defects, and corrupted
             // buffers.
             let null = vec![mcheck(lp("/a")), mdelete(PathIn::Legacy(None))];
-            assert_eq!(same_multi(mk, null, false), Err(MARSHAL));
+            assert_eq!(same_multi(mk, null, false), Err(validate(ZBADARGUMENTS)));
             let bad = vec![mdelete(lp("bad")), mcheck(lp("/c"))];
-            assert_eq!(same_multi(mk, bad, false), Err(MARSHAL));
+            assert_eq!(same_multi(mk, bad, false), Err(validate(ZBADARGUMENTS)));
             let mut defect = ref_sub_ops(lp);
             if let Some(MultiOp::SetData { defect: d, .. }) = defect.get_mut(3) {
                 *d = DEFECT;
@@ -3028,10 +3104,27 @@ mod tests {
             assert_eq!(same_multi(mk, unimpl, false), Err(validate(ZUNIMPLEMENTED)));
             let read = vec![MultiOp::GetData { path: lp("/a") }];
             assert_eq!(same_multi(mk, read, false), Err(validate(ZUNIMPLEMENTED)));
-            // Unrecoverable session state causes immediate rejection whether sub-operations are
-            // present or empty.
-            assert_eq!(same_multi(mk, ref_sub_ops(lp), true), Err(MARSHAL));
-            assert_eq!(same_multi(mk, Vec::new(), true), Err(MARSHAL));
+            // An unrecoverable session rejects a multi with or without sub-operations.
+            assert_eq!(
+                same_multi(mk, ref_sub_ops(lp), true),
+                Err(validate(ZINVALIDSTATE))
+            );
+            assert_eq!(
+                same_multi(mk, Vec::new(), true),
+                Err(validate(ZINVALIDSTATE))
+            );
+            // The first failed sub-operation sets the code.
+            let mut first_defect = ref_sub_ops(lp);
+            if let Some(MultiOp::SetData { defect: d, .. }) = first_defect.get_mut(3) {
+                *d = DEFECT;
+            }
+            first_defect.push(mdelete(lp("bad")));
+            assert_eq!(same_multi(mk, first_defect, false), Err(MARSHAL));
+            let bad_first = vec![mdelete(lp("bad")), mcheck(PathIn::Legacy(None))];
+            assert_eq!(
+                same_multi(mk, bad_first, true),
+                Err(validate(ZBADARGUMENTS))
+            );
         }
         // Read-only multi-transactions do not support borrowed sub-operation references.
         let mut c = legacy();
@@ -3092,8 +3185,7 @@ mod tests {
             let got = multi_outcome(&mut borrowed, Vec::new(), Some(&refs), DEFECT);
             assert_eq!(want, Err((Stage::Enqueue, ZMARSHALLINGERROR)));
             assert_eq!(got, want);
-            // Sub-operation path syntax failures within multi-transactions trigger
-            // ZMARSHALLINGERROR.
+            // A bad sub-operation path fails at the validation stage with ZBADARGUMENTS.
             let bad = vec![mdelete(path("bad"))];
             let bad_refs: Vec<MultiOpRef<'_>> = bad.iter().map(as_ref_op).collect();
             let want = multi_outcome(&mut owned, bad.clone(), None, InputDefect::default());
@@ -3103,7 +3195,7 @@ mod tests {
                 Some(&bad_refs),
                 InputDefect::default(),
             );
-            assert_eq!(want, Err((Stage::Enqueue, ZMARSHALLINGERROR)));
+            assert_eq!(want, Err((Stage::Validate, ZBADARGUMENTS)));
             assert_eq!(got, want);
             assert_untouched(&owned);
             assert_untouched(&borrowed);

@@ -20,11 +20,11 @@
  * Concurrent execution of independent single threaded handles across separate
  * threads. Mode: DEV.
  *
- * The legacy single threaded library stores its XID counter and log formatting
- * buffers in process-wide static storage without synchronization, causing data
- * races when two threads drive separate st handles concurrently. The Rust
- * drop-in maintains per-handle XID counters and thread-local log
- * formatting buffers.
+ * The legacy single threaded library stores its log formatting buffers in
+ * process-wide static storage without synchronization. This causes data races
+ * when two threads drive separate st handles concurrently. Both libraries keep
+ * a request XID counter per handle. The Rust drop-in also keeps its log
+ * formatting buffers per thread.
  *
  * Each worker thread drives its own st handle with a dedicated select() loop at
  * ZOO_LOG_LEVEL_DEBUG, pipelining zoo_aexists requests for paths tagged with a

@@ -331,9 +331,9 @@ fn auth_credential(cert: *const c_char, cert_len: i32) -> Result<SecretBytes, zk
 /// Submits an asynchronous ZooKeeper operation to the runtime driver.
 ///
 /// On `ZKRS_OK`, ownership of the token is transferred to the driver for exactly-once completion
-/// delivery. For local-only watch removals (`ZKRS_OK_LOCAL`), the token is returned to C for
-/// immediate completion. On any failure status, token ownership is relinquished back to C for
-/// deallocation.
+/// delivery. A local watch removal (`ZKRS_OK_LOCAL`) is complete when the call returns. The
+/// driver keeps no token, and C frees the request without a call to the completion. On any
+/// failure status, the token goes back to C, and C frees it.
 #[allow(unsafe_code, reason = "a C export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn zkrs_submit(
@@ -347,17 +347,21 @@ pub extern "C" fn zkrs_submit(
         let d = require_driver(i);
         let rq: zkrs_request = raw::read_struct(rq);
         let req = build_request(i, &rq, token, delivery);
-        with_outbox(ob, i, |o| match submit_borrowed(d, req, &rq, o) {
-            Ok(Submitted::Queued { .. }) => zkrs_status::ZKRS_OK,
-            // Local watch removal completions are handled directly in C; return token without
-            // driver retention.
-            Ok(Submitted::Local(t)) => {
-                let _ = t.into_raw();
-                zkrs_status::ZKRS_OK_LOCAL
-            }
-            Err(e) => status_of(e),
-        })
+        with_outbox(ob, i, |o| submit_status(submit_borrowed(d, req, &rq, o)))
     })
+}
+
+/// Maps a submission outcome to its FFI status. The driver keeps the token only on `ZKRS_OK`.
+fn submit_status(r: Result<Submitted<CTokens>, SubmitError<CTokens>>) -> zkrs_status {
+    match r {
+        Ok(Submitted::Queued { .. }) => zkrs_status::ZKRS_OK,
+        // A local watch removal is complete. The driver keeps no token, and C frees the request.
+        Ok(Submitted::Local(t)) => {
+            let _ = t.into_raw();
+            zkrs_status::ZKRS_OK_LOCAL
+        }
+        Err(e) => status_of(e),
+    }
 }
 
 /// Registers an authentication identity with the ZooKeeper session (`zoo_add_auth`).
@@ -393,8 +397,8 @@ pub extern "C" fn zkrs_add_auth(
             return zkrs_status::ZKRS_SYSTEM;
         }
         let done = (token != 0).then(|| CReq::new(token, ZKRS_K_VOID, i.host().discard_fn()));
-        with_outbox(ob, i, |_| {
-            match d.add_auth(JString::Bytes(scheme), cred, done) {
+        with_outbox(ob, i, |ob| {
+            match d.add_auth(JString::Bytes(scheme), cred, done, ob) {
                 Ok(()) => zkrs_status::ZKRS_OK,
                 Err(e) => {
                     // C deallocates completion records on non-OK statuses; extract token without
@@ -574,7 +578,10 @@ mod tests {
     ) -> zkrs_status {
         let mut ob = empty_outbox();
         let st = zkrs_add_auth(h, c"digest".as_ptr(), cert, len, token, flags, &mut ob);
-        assert!(ob.r#impl.is_null(), "the mt add_auth fills no outbox");
+        assert!(
+            ob.r#impl.is_null(),
+            "an add_auth before the session opens fills no outbox"
+        );
         st
     }
 
@@ -950,6 +957,24 @@ mod tests {
         assert_eq!(defects_of(&m, 1, false), InputDefect::default());
     }
 
+    /// Verifies that a local watch removal gives its token back to C and the driver keeps no
+    /// copy. C then frees the request without a discard call.
+    #[test]
+    fn a_local_removal_gives_the_token_back() {
+        let _rec = standin::recorder();
+        let local = Ok(Submitted::Local(CReq::new(
+            41,
+            ZKRS_K_VOID,
+            standin::discard_token,
+        )));
+        assert_eq!(submit_status(local), zkrs_status::ZKRS_OK_LOCAL);
+        assert_eq!(
+            submit_status(Ok(Submitted::Queued { xid: 1 })),
+            zkrs_status::ZKRS_OK
+        );
+        assert!(standin::discarded().is_empty());
+    }
+
     #[test]
     fn status_of_gives_the_token_back() {
         let _rec = standin::recorder();
@@ -1072,17 +1097,18 @@ mod tests {
         rw.wtype = 1;
         rw.watch_fn = 0x300;
         assert_eq!(submit(h, &rw, 24), zkrs_status::ZKRS_NOWATCHER);
-        // Null watcher callbacks match any active watcher; local removals complete on the C side.
+        // A null watcher matches only a path that has a watcher. The check fails on the client
+        // for a local and for a server removal, and the driver keeps no token.
         rw.watch_fn = 0;
         rw.flags = ZKRS_F_LOCAL;
-        assert_eq!(submit(h, &rw, 25), zkrs_status::ZKRS_OK_LOCAL);
+        assert_eq!(submit(h, &rw, 25), zkrs_status::ZKRS_NOWATCHER);
         rw.flags = ZKRS_F_REMOVE_ALL;
-        assert_eq!(submit(h, &rw, 26), zkrs_status::ZKRS_OK);
+        assert_eq!(submit(h, &rw, 26), zkrs_status::ZKRS_NOWATCHER);
         assert!(standin::discarded().is_empty());
         zkrs_handle_release(h);
         let mut d = standin::discarded();
         d.sort_unstable();
-        assert_eq!(d, vec![23, 26, 27]);
+        assert_eq!(d, vec![23, 27]);
     }
 
     /// Verifies that negative credential lengths and allocation failures return `ZKRS_SYSTEM`.

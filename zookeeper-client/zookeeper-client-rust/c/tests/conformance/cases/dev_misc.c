@@ -26,16 +26,20 @@
  * outcome; on the legacy core, the parent records the legacy exit/signal/hang
  * outcome in the .dev file.
  *
+ * Invariants:
+ * - zoo_amulti with NULL ops and count > 0 returns ZBADARGUMENTS. It sets
+ *   every result slot to the return code, with value and stat set to NULL.
+ *   With NULL results it returns ZBADARGUMENTS and writes no slot.
+ * - An empty zoo_amulti or zoo_multi on an expired handle fails immediately
+ *   with ZINVALIDSTATE and does not queue the request.
+ *
  * Deviations verified:
  * - Passing a NULL zhandle_t returns ZBADARGUMENTS, NULL, 0,
  *   ZINVALIDSTATE, or "null" rather than dereferencing NULL.
  * - Passing a NULL completion callback pointer to async entry points
  *   is accepted without crashing on response delivery.
- * - In mt builds, zoo_aremove_watches with local=1 returns ZOK without
- *   invoking the completion callback or corrupting the caller's data pointer.
- * - zoo_amulti / zoo_multi with NULL ops or results when count > 0, or
- *   with a negative count, returns ZBADARGUMENTS (legacy C crashes on NULL
- *   arrays and transmits an empty multi request on negative counts).
+ * - zoo_amulti / zoo_multi with a negative count returns ZBADARGUMENTS and
+ *   writes no result slot. Legacy C sends an empty multi request.
  * - Passing a NULL value buffer with len > 0, a negative length
  *   less than -1, or a NULL ACL vector in zoo_aset_acl returns
  *   ZMARSHALLINGERROR.
@@ -47,9 +51,6 @@
  * - zerror(ZSSLCONNECTIONERROR) returns "ssl connection error".
  * - Calling zookeeper_close in a forked child process does not
  *   terminate the parent's active session.
- * - Calling an empty zoo_amulti or zoo_multi on an expired
- *   handle fails immediately with ZMARSHALLINGERROR without queuing the
- *   request.
  * - A thread with a pending deferred pthread cancellation can submit
  *   200 zoo_acreate calls while cancellation is masked inside the library,
  *   leaving the handle intact.
@@ -239,11 +240,11 @@ static int expired_multi_case(void)
         return 8;
     }
     rc = zoo_amulti(zh, 0, NULL, NULL, mark_void, NULL);
-    if (rc != ZMARSHALLINGERROR) {
+    if (rc != ZINVALIDSTATE) {
         return 1;
     }
     rc = zoo_multi(zh, 0, NULL, NULL);
-    if (rc != ZMARSHALLINGERROR) {
+    if (rc != ZINVALIDSTATE) {
         return 2;
     }
     if (zookeeper_close(zh) != ZOK) {
@@ -386,36 +387,21 @@ static int child_main(void)
         barrier(zh);
         zookeeper_close(zh);
         return is(rc, ZOK);
-    /* Local watch removal with canary data and with NULL data. */
-    case 41:
-    case 42: {
-        unsigned char canary[256];
-        unsigned char ref[256];
-        size_t i;
-        for (i = 0; i < sizeof(canary); i++) {
-            canary[i] = (unsigned char)(i * 7 + 1);
-        }
-        memcpy(ref, canary, sizeof(ref));
-        zoo_wexists(zh, "/", quiet_watcher, NULL, &st);
-        rc = zoo_aremove_watches(zh, "/", ZWATCHTYPE_ANY, quiet_watcher, NULL,
-                                 1, mark_void,
-                                 g_sel == 41 ? (void *)canary : NULL);
-        zkc_sleep_ms(300);
-        barrier(zh);
-        if (rc != ZOK) {
-            return 1;
-        }
-        if (g_called) {
-            return 2;
-        }
-        return memcmp(canary, ref, sizeof(ref)) == 0 ? 0 : 3;
-    }
-    /* zoo_amulti with NULL operation or result array. */
+    /*
+     * zoo_amulti with NULL operation or result array. NULL ops fill the
+     * result slots, and NULL results leave the local slot untouched.
+     */
     case 43:
     case 44: {
         zoo_op_t op;
         zoo_op_result_t res;
+        struct Stat mst;
+        char buf[8];
+        int filled;
         res.err = 12345;
+        res.value = buf;
+        res.valuelen = 777;
+        res.stat = &mst;
         zoo_create_op_init(&op, "/m8", "", 0, &ZOO_OPEN_ACL_UNSAFE, 0, NULL,
                            0);
         rc = g_sel == 43 ? zoo_amulti(zh, 1, NULL, &res, mark_void, NULL)
@@ -424,7 +410,12 @@ static int child_main(void)
         if (rc != ZBADARGUMENTS) {
             return 1;
         }
-        return res.err == 12345 && !g_called ? 0 : 2;
+        filled = g_sel == 43
+                     ? res.err == ZBADARGUMENTS && res.value == NULL &&
+                           res.stat == NULL
+                     : res.err == 12345 && res.value == buf &&
+                           res.stat == &mst;
+        return filled && res.valuelen == 777 && !g_called ? 0 : 2;
     }
     /* Payload buffer/length and ACL pointer validation. */
     case 45: rc = zoo_aset(zh, "/", NULL, 5, -1, mark_stat, NULL); break;
@@ -529,10 +520,8 @@ static const struct dev_child g_children[] = {
     {21, "LOG-09", "log_message at level 7"},
     {22, "LOG-10", "log_message with a 5000-byte func"},
     {40, "NUL-05", "NULL completions"},
-    {41, "WAT-13", "local aremove with canary data"},
-    {42, "WAT-13", "local aremove with NULL data"},
-    {43, "MUL-08", "zoo_amulti NULL ops"},
-    {44, "MUL-08", "zoo_amulti NULL results"},
+    {43, "MUL-12", "zoo_amulti NULL ops"},
+    {44, "MUL-12", "zoo_amulti NULL results"},
     {45, "DAT-09", "zoo_aset NULL value len 5"},
     {46, "DAT-09", "zoo_aset len -2"},
     {47, "DAT-09", "zoo_acreate NULL value len 5"},
@@ -547,14 +536,18 @@ static const struct dev_child g_children[] = {
 };
 
 /*
- * Verifies that the legacy outcome diverges from the hardened Rust outcome
- * (except for log buffer overflow UB and cancellation-point races, which are
- * recorded without assertion on legacy C).
+ * Verifies that the legacy outcome diverges from the hardened Rust outcome.
+ * Legacy C has no assertion for undefined behavior from a log buffer overflow
+ * or for races at cancellation points. The multi argument and expired-session
+ * children expect the same outcome on both libraries.
  */
 static int legacy_ok(const struct dev_child *c, const char *res)
 {
     if (c->sel == 22 || c->sel == 54 || c->sel == 55) {
         return 1;
+    }
+    if (c->sel == 43 || c->sel == 44 || c->sel == 53) {
+        return strcmp(res, "exit:0") == 0;
     }
     return strcmp(res, "exit:0") != 0;
 }

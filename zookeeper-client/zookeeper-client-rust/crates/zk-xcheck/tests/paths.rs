@@ -33,6 +33,8 @@
 )]
 #![allow(clippy::disallowed_macros)]
 
+use std::borrow::Cow;
+
 use zk_proto::legacy::chroot::{prepend_c, strip_c};
 use zk_proto::legacy::connect::{long_to_int, parse_servers, strtol_base0};
 use zk_proto::legacy::hashtable::c_str;
@@ -276,12 +278,56 @@ fn host_list_matches_resolve_hosts() {
 #[test]
 fn chroot_join_and_strip_match_c() {
     const ALPHABET: &[u8] = b"//ap2x";
+    const CHROOT_MODES: &[i32] = &[0, 2, 3, 6];
+    const CHROOTS: &[&[u8]] = &[b"/app", b"/zoo", b"/zookeeper", b"/zookeeper/config", b"/"];
+    const PATHS: &[&[u8]] = &[
+        b"/",
+        b"",
+        b"x",
+        b"2/x",
+        b"/x",
+        b"/zookeeper/config",
+        b"/zookeeper",
+        b"/zookeeper/config/x",
+        b"/zoo",
+        b"/app2/x",
+        b"/app/",
+    ];
     let mut rng = SplitMix64::new(0xc4_7007);
     let word = |rng: &mut SplitMix64, max: usize| -> Vec<u8> {
         let len = rng.index(max + 1);
         (0..len).map(|_| *rng.pick(ALPHABET).unwrap()).collect()
     };
+    let check = |c: &CApi, chroot: Option<&[u8]>, path: &[u8], mode: i32| {
+        let ctx = format!("chroot {chroot:?} path {path:?} mode {mode}");
+        assert_eq!(
+            c.prepend(chroot, path, mode),
+            prepend_c(chroot, path, mode).map(Cow::into_owned),
+            "prepend_chroot: {ctx}"
+        );
+        c.log_clear();
+        let got = c.sub_string(chroot, path);
+        let want = strip_c(chroot, path);
+        assert_eq!(got, want.path.clone().into_owned(), "sub_string: {ctx}");
+        let logs = c.logs();
+        assert_eq!(
+            logs.len(),
+            usize::from(want.mismatch),
+            "mismatch log: {ctx}"
+        );
+        if let Some(l) = logs.first() {
+            assert_eq!(l.fmt, "server path %s does not include chroot path %s");
+        }
+    };
     with_c(|c| {
+        let fixed: Vec<Option<&[u8]>> = CHROOTS.iter().copied().map(Some).chain([None]).collect();
+        for chroot in fixed {
+            for &path in PATHS {
+                for &mode in CHROOT_MODES {
+                    check(c, chroot, path, mode);
+                }
+            }
+        }
         for _ in 0..50_000 {
             let chroot = if rng.chance(1, 5) {
                 None
@@ -289,25 +335,8 @@ fn chroot_join_and_strip_match_c() {
                 Some(word(&mut rng, 5))
             };
             let path = word(&mut rng, 7);
-            let ctx = format!("chroot {chroot:?} path {path:?}");
-            assert_eq!(
-                c.prepend(chroot.as_deref(), &path),
-                prepend_c(chroot.as_deref(), &path).into_owned(),
-                "prepend_string: {ctx}"
-            );
-            c.log_clear();
-            let got = c.sub_string(chroot.as_deref(), &path);
-            let want = strip_c(chroot.as_deref(), &path);
-            assert_eq!(got, want.path.clone().into_owned(), "sub_string: {ctx}");
-            let logs = c.logs();
-            assert_eq!(
-                logs.len(),
-                usize::from(want.mismatch),
-                "mismatch log: {ctx}"
-            );
-            if let Some(l) = logs.first() {
-                assert_eq!(l.fmt, "server path %s does not include chroot path %s");
-            }
+            let mode = *rng.pick(CHROOT_MODES).unwrap();
+            check(c, chroot.as_deref(), &path, mode);
         }
     });
 }

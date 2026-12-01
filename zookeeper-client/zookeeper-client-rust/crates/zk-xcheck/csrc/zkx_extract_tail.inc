@@ -44,14 +44,19 @@ int zkx_count_hosts(const char *hosts)
     return count_hosts((char *)hosts);
 }
 
-/* Always returns a heap-allocated string; caller must release via zkx_free(). */
-char *zkx_prepend(const char *chroot, const char *path)
+/*
+ * Returns a heap-allocated string, or NULL for a path that prepend_chroot
+ * rejects. The caller releases a non-NULL result with zkx_free().
+ */
+char *zkx_prepend(const char *chroot, const char *path, int mode)
 {
     zhandle_t zh;
     char *r;
     memset(&zh, 0, sizeof(zh));
     zh.chroot = (char *)chroot;
-    r = prepend_string(&zh, path);
+    r = prepend_chroot(&zh, path, mode);
+    if (r == NULL)
+        return NULL;
     return r == path ? strdup(path) : r;
 }
 

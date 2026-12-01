@@ -527,7 +527,7 @@ typedef struct zkrs_init_args {
      */
     uint32_t sasl;
     /**
-     * The xid seed, `(int32_t)time(0)`.
+     * The first request xid of the handle. The shim sets 1. A non-positive value becomes 1.
      */
     int32_t xid_seed;
     /**

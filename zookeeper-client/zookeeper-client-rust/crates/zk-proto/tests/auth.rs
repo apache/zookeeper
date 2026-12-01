@@ -38,11 +38,11 @@ use zk_jute::{
 };
 use zk_proto::{
     Connection,
-    action::ConnectStart,
+    action::{ConnectStart, TransportFailure},
     compat::Compat,
     config::Config,
     log::{LogArg, LogSite},
-    output::Output,
+    output::{Output, Stopped},
     request::{AddAuthError, InputDefect, Op, PathIn, Request, Route},
     secret::SecretBytes,
     state::State,
@@ -89,6 +89,8 @@ enum Ev {
     Lockpoint,
     /// Session state transition event carrying the integer state code.
     Session(i32),
+    /// Warning for an authentication reply without a pending request, with its status code.
+    Unmatched(i64),
 }
 
 /// Drains all pending connection outputs and advances across suspended synchronization barriers,
@@ -109,6 +111,13 @@ fn run(c: &mut Connection<Tk>) -> Vec<Ev> {
                         a => panic!("unexpected args {a:?}"),
                     };
                     evs.push(Ev::Scheme(r.site, scheme));
+                }
+                Output::Log(r) if r.site == LogSite::AuthReplyUnmatched => {
+                    let err = match r.args.as_slice() {
+                        [LogArg::I64(e)] => *e,
+                        a => panic!("unexpected args {a:?}"),
+                    };
+                    evs.push(Ev::Unmatched(err));
                 }
                 Output::Auth {
                     tokens,
@@ -216,36 +225,49 @@ fn response(timeout: i32, session_id: i64, read_only: bool) -> Vec<u8> {
     b
 }
 
-#[test]
-fn an_add_before_the_connect_send_keeps_the_connect_first() {
-    let mut c = conn(Compat::LEGACY_C, false);
-    c.handle_connect_started(ConnectStart::InProgress, Millis(0));
-    c.handle_tcp_connected(Millis(0));
-    c.handle_transport_ready(Millis(0));
-    // Credentials registered prior to flushing the initial handshake packet are queued behind the
-    // leading `ConnectRequest` frame so connection negotiation always precedes authentication.
-    add(&mut c, "a", 1).unwrap();
-    assert_eq!(send(&mut c), vec![None]);
-    let _ = respond(&mut c, false);
-    assert_eq!(send(&mut c), schemes(&["a", "a"]));
-    assert_eq!(
-        reply(&mut c, 0),
-        vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
-    );
-    assert_eq!(reply(&mut c, 0), vec![Ev::Lockpoint, ok("a")]);
+/// Injects the `ConnectResponse` and drains outputs until the session finalization stops at
+/// its authentication lockpoint. The state is then connected, but the resend is not done yet.
+fn respond_to_lockpoint(c: &mut Connection<Tk>) -> Stopped {
+    let body = response(30_000, 0x55, false);
+    let mut frame = i32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+    assert_eq!(c.handle_read(&frame, Millis(0)).frames, 1);
+    let mut established = false;
+    loop {
+        while let Some(o) = c.poll_output() {
+            if let Output::Log(r) = o {
+                established |= r.site == LogSite::SessionEstablished;
+            }
+        }
+        let stopped = c.take_stopped().unwrap();
+        if established {
+            assert_eq!(c.state(), State::Connected);
+            return stopped;
+        }
+        c.resume(stopped, Millis(0));
+    }
 }
 
+/// Verifies that an add before the session opens only stores the credential. The resend sends
+/// it once, and its reply completes the request.
 #[test]
-fn native_duplicate_goes_after_the_resend() {
-    let mut compat = Compat::NATIVE;
-    compat.auth_dup_while_associating = true;
-    let mut c = conn(compat, false);
-    connect(&mut c);
-    add(&mut c, "a", 1).unwrap();
-    let _ = respond(&mut c, false);
-    assert_eq!(send(&mut c), schemes(&["a", "a"]));
-    assert_eq!(reply(&mut c, 0), vec![ok("a"), Ev::Auth(vec![1], 0, false)]);
-    assert_eq!(reply(&mut c, 0), vec![ok("a")]);
+fn an_add_before_the_connect_send_goes_out_once() {
+    for compat in [Compat::LEGACY_C, Compat::NATIVE] {
+        let mut c = conn(compat, false);
+        c.handle_connect_started(ConnectStart::InProgress, Millis(0));
+        c.handle_tcp_connected(Millis(0));
+        c.handle_transport_ready(Millis(0));
+        add(&mut c, "a", 1).unwrap();
+        assert_eq!(send(&mut c), vec![None]);
+        let _ = respond(&mut c, false);
+        assert_eq!(send(&mut c), schemes(&["a"]));
+        let evs = reply(&mut c, 0);
+        assert!(
+            evs.ends_with(&[ok("a"), Ev::Auth(vec![1], 0, false)]),
+            "{evs:?}"
+        );
+        assert_eq!(c.state(), State::Connected);
+    }
 }
 
 #[test]
@@ -270,15 +292,20 @@ fn native_failure_completes_only_the_rejected_token() {
     assert_eq!(c.state(), State::AuthFailed);
 }
 
-/// Verifies that an authentication rejection reply resolves only its corresponding in-flight token
-/// before connection teardown drains remaining uncompleted authentication tokens.
+/// Verifies that each reply completes only the oldest pending request. A rejection then tears
+/// down the session, and the teardown fails the later pending request.
 #[test]
 fn legacy_failure_completes_only_the_rejected_token() {
     let mut c = conn(Compat::LEGACY_C, false);
     let _ = establish(&mut c, false);
     add(&mut c, "a", 1).unwrap();
     add(&mut c, "bogus", 2).unwrap();
-    assert_eq!(send(&mut c), schemes(&["bogus", "a"]));
+    add(&mut c, "c", 3).unwrap();
+    assert_eq!(send(&mut c), schemes(&["a", "bogus", "c"]));
+    assert_eq!(
+        reply(&mut c, 0),
+        vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
+    );
     let evs = reply(&mut c, rc::ZAUTHFAILED);
     assert_eq!(
         evs,
@@ -288,10 +315,171 @@ fn legacy_failure_completes_only_the_rejected_token() {
             Ev::Auth(vec![2], rc::ZAUTHFAILED, true),
             Ev::Session(State::AuthFailed.code()),
             Ev::Lockpoint,
-            Ev::Auth(vec![1], rc::ZAUTHFAILED, true),
+            Ev::Auth(vec![3], rc::ZAUTHFAILED, true),
         ]
     );
     assert_eq!(c.state(), State::AuthFailed);
+}
+
+/// Verifies that both profiles ignore an authentication reply without a pending request. The
+/// client logs a warning, keeps the session and completes no request.
+#[test]
+fn a_reply_without_a_request_is_ignored() {
+    for compat in [Compat::LEGACY_C, Compat::NATIVE] {
+        let lockpoint = compat == Compat::LEGACY_C;
+        for err in [0, rc::ZAUTHFAILED] {
+            let mut c = conn(compat, false);
+            let _ = establish(&mut c, false);
+            let mut want = Vec::new();
+            if lockpoint {
+                want.push(Ev::Lockpoint);
+            }
+            want.push(Ev::Unmatched(i64::from(err)));
+            assert_eq!(reply(&mut c, err), want);
+            assert_eq!(c.state(), State::Connected);
+            add(&mut c, "a", 1).unwrap();
+            assert_eq!(send(&mut c), schemes(&["a"]));
+            let evs = reply(&mut c, 0);
+            assert!(
+                evs.ends_with(&[ok("a"), Ev::Auth(vec![1], 0, false)]),
+                "{evs:?}"
+            );
+        }
+    }
+}
+
+/// Verifies that stored credentials complete separately, in wire order. The legacy profile
+/// resends them in reverse order, so the last stored credential goes out first.
+#[test]
+fn stored_credentials_complete_separately() {
+    for (compat, order, first, second) in [
+        (Compat::LEGACY_C, ["good", "bad"], 2, 1),
+        (Compat::NATIVE, ["bad", "good"], 1, 2),
+    ] {
+        let mut c = conn(compat, false);
+        connect(&mut c);
+        add(&mut c, "bad", 1).unwrap();
+        add(&mut c, "good", 2).unwrap();
+        let _ = respond(&mut c, false);
+        assert_eq!(send(&mut c), schemes(&order));
+        let mut got = Vec::new();
+        for err in [0, rc::ZAUTHFAILED] {
+            for e in reply(&mut c, err) {
+                if let Ev::Auth(tokens, rc, _) = e {
+                    got.push((tokens, rc));
+                }
+            }
+        }
+        assert_eq!(got, vec![(vec![first], 0), (vec![second], rc::ZAUTHFAILED)]);
+        assert_eq!(c.state(), State::AuthFailed);
+    }
+}
+
+/// Verifies that a reconnect resend completes no request. A request without a reply before the
+/// connection loss gets `ZCONNECTIONLOSS`, and its credential stays for the resend.
+#[test]
+fn a_reconnect_resend_completes_no_request() {
+    for (compat, order) in [(Compat::LEGACY_C, ["b", "a"]), (Compat::NATIVE, ["a", "b"])] {
+        let mut c = conn(compat, false);
+        let _ = establish(&mut c, false);
+        add(&mut c, "a", 1).unwrap();
+        add(&mut c, "b", 2).unwrap();
+        assert_eq!(send(&mut c), schemes(&["a", "b"]));
+        let evs = reply(&mut c, 0);
+        assert!(evs.contains(&Ev::Auth(vec![1], 0, false)), "{evs:?}");
+        let _ = c.handle_transport_failed(TransportFailure::Eof, Millis(0));
+        let evs = run(&mut c);
+        let lost: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Auth(t, rc, _) => Some((t.clone(), *rc)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, vec![(vec![2], rc::ZCONNECTIONLOSS)]);
+        let _ = establish(&mut c, false);
+        assert_eq!(send(&mut c), schemes(&order));
+        for _ in order {
+            let evs = reply(&mut c, 0);
+            assert!(!evs.iter().any(|e| matches!(e, Ev::Auth(..))), "{evs:?}");
+        }
+        assert_eq!(c.state(), State::Connected);
+    }
+}
+
+/// Collects the authentication completions of `evs` as token lists with their return codes.
+fn auth_results(evs: &[Ev]) -> Vec<(Vec<u32>, i32)> {
+    evs.iter()
+        .filter_map(|e| match e {
+            Ev::Auth(t, rc, _) => Some((t.clone(), *rc)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Verifies that a connection loss completes the resent requests in wire order, as legacy C
+/// `get_auth_completions` does. The legacy resend sends the last credential first.
+#[test]
+fn a_loss_after_the_resend_completes_in_wire_order() {
+    for (compat, order, tokens) in [
+        (Compat::LEGACY_C, ["c", "b", "a"], vec![3, 2, 1]),
+        (Compat::NATIVE, ["a", "b", "c"], vec![1, 2, 3]),
+    ] {
+        let mut c = conn(compat, false);
+        connect(&mut c);
+        add(&mut c, "a", 1).unwrap();
+        add(&mut c, "b", 2).unwrap();
+        add(&mut c, "c", 3).unwrap();
+        let _ = respond(&mut c, false);
+        assert_eq!(send(&mut c), schemes(&order));
+        let _ = c.handle_transport_failed(TransportFailure::Eof, Millis(0));
+        assert_eq!(
+            auth_results(&run(&mut c)),
+            vec![(tokens, rc::ZCONNECTIONLOSS)]
+        );
+    }
+}
+
+/// Verifies that the teardown after a rejected resend completes the remaining requests in wire
+/// order. The rejected credential goes out first in both profiles.
+#[test]
+fn a_rejected_resend_fails_the_rest_in_wire_order() {
+    for (compat, added, rest) in [
+        (Compat::LEGACY_C, ["a", "b", "bogus"], vec![2, 1]),
+        (Compat::NATIVE, ["bogus", "a", "b"], vec![2, 3]),
+    ] {
+        let mut c = conn(compat, false);
+        connect(&mut c);
+        for (tok, scheme) in (1..).zip(added) {
+            add(&mut c, scheme, tok).unwrap();
+        }
+        let _ = respond(&mut c, false);
+        assert_eq!(send(&mut c)[0], Some(b"bogus".to_vec()));
+        let rejected = if compat == Compat::LEGACY_C { 3 } else { 1 };
+        assert_eq!(
+            auth_results(&reply(&mut c, rc::ZAUTHFAILED)),
+            vec![(vec![rejected], rc::ZAUTHFAILED), (rest, rc::ZAUTHFAILED)]
+        );
+        assert_eq!(c.state(), State::AuthFailed);
+    }
+}
+
+/// Verifies that an add between the state change and the resend goes out once. The resend
+/// sends the stored credential, and its reply completes the request.
+#[test]
+fn an_add_during_finalize_goes_out_once() {
+    let mut c = conn(Compat::LEGACY_C, false);
+    connect(&mut c);
+    let stopped = respond_to_lockpoint(&mut c);
+    add(&mut c, "a", 1).unwrap();
+    c.resume(stopped, Millis(0));
+    let _ = run(&mut c);
+    assert_eq!(send(&mut c), schemes(&["a"]));
+    assert_eq!(
+        reply(&mut c, 0),
+        vec![Ev::Lockpoint, ok("a"), Ev::Auth(vec![1], 0, false)]
+    );
+    assert_eq!(c.state(), State::Connected);
 }
 
 /// Submits a `SetData` request carrying a payload of `len` bytes.

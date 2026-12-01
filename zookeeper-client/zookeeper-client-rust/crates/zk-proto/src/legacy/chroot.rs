@@ -14,27 +14,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Znode chroot prefix manipulation and path boundary normalization routines.
+//! Chroot prefix rules for client paths and server paths.
 //!
-//! Historical C ZooKeeper clients manipulated chroot path prefixes via naive byte-level
-//! concatenation (`prepend_string`) and substring prefix matching (`sub_string`), which
-//! failed to respect component boundaries (for example, erroneously stripping `/app` from
-//! `/app2/child` to yield `2/child`). This module provides reference implementations of the
-//! historical C behaviors alongside robust, boundary-aware path normalization adopted by modern
-//! native drivers and safe runtimes.
+//! This module holds reference copies of the legacy C functions `prepend_chroot` and
+//! `sub_string`. It also holds the boundary-aware join and strip rules of the native client.
 //!
-//! Under boundary-aware normalization:
-//! - Outbound client paths operating under an active chroot must be absolute (starting with `/`).
-//!   A root path `/` translates directly to the chroot path itself, whereas non-root paths have
-//!   the chroot prefix concatenated along boundary slashes. Sequential node creations directly
-//!   targeting `/` under a chroot are rejected as invalid arguments (`ZBADARGUMENTS`) because
-//!   resulting sequence nodes would escape the chroot namespace.
-//! - Inbound server-originated paths have the chroot stripped strictly along path component
-//!   boundaries (requiring an exact trailing `/` boundary or identical string match). Paths
-//!   outside the configured chroot remain untruncated and trigger diagnostic warnings.
-//! - Special system paths, specifically the ensemble dynamic configuration node
-//!   `/zookeeper/config`, bypass chroot prefixing on outbound requests and are emitted directly
-//!   to client watchers.
+//! The legacy C rules are as follows:
+//! - Under a chroot, a client path must be absolute. A null, empty or relative path gives
+//!   `ZBADARGUMENTS` before the client sends a request.
+//! - The client root `/` maps to the chroot node. A sequential create of `/` sends
+//!   `<chroot>/`, so the sequence node is a child of the chroot.
+//! - Other client paths get the chroot prefix.
+//! - The client strips the chroot from a server path only at a `/` component boundary.
+//!   Thus `/app2/x` under `/app` is outside the chroot.
+//! - A server path outside the chroot comes back unchanged and logs
+//!   "server path %s does not include chroot path %s".
+//!   The configuration node `/zookeeper/config` comes back unchanged with no log.
+//!
+//! The native rules use the same boundary strip. The native client rejects a sequential create
+//! of `/` under a chroot, and it drops or fails server paths outside the chroot.
 
 use std::borrow::Cow;
 
@@ -61,9 +59,6 @@ pub struct Stripped<'a> {
 pub enum JoinError {
     /// Application path lacks a mandatory leading slash (`/`) required under active chroot.
     NotAbsolute,
-    /// Sequential node creation targeted directly at `/` under a chroot, which would escape the
-    /// chroot hierarchy.
-    SequentialOnRoot,
     /// Combined path violates structural znode naming or character constraints.
     InvalidPath,
 }
@@ -87,27 +82,33 @@ pub fn is_config_node(path: &[u8]) -> bool {
     path == CONFIG_NODE
 }
 
-/// Reference implementation of historical C client path concatenation (`prepend_string`).
+/// Reference copy of the legacy C `prepend_chroot`.
 ///
-/// In the legacy C implementation, single-byte paths (i.e. `"/"`) are replaced by the chroot,
-/// while all other paths are naively appended to the chroot buffer without boundary validation.
-pub fn prepend_c<'a>(chroot: Option<&[u8]>, path: &'a [u8]) -> Cow<'a, [u8]> {
+/// A missing chroot gives the client path unchanged. Under a chroot, a path that does not start
+/// with `/` gives `None`. The client root maps to the chroot node, except for a sequential
+/// create. That create keeps the slash, so the server makes a child of the chroot. This copy
+/// does not filter the chroot value, so it stays byte-exact with C.
+pub fn prepend_c<'a>(chroot: Option<&[u8]>, path: &'a [u8], mode: i32) -> Option<Cow<'a, [u8]>> {
     let Some(root) = chroot else {
-        return Cow::Borrowed(path);
+        return Some(Cow::Borrowed(path));
     };
-    if path.len() == 1 {
-        return Cow::Owned(root.to_vec());
+    if path.first() != Some(&b'/') {
+        return None;
+    }
+    if path == b"/" && !is_sequence(mode) {
+        return Some(Cow::Owned(root.to_vec()));
     }
     let mut out = Vec::with_capacity(root.len().saturating_add(path.len()));
     out.extend_from_slice(root);
     out.extend_from_slice(path);
-    Cow::Owned(out)
+    Some(Cow::Owned(out))
 }
 
-/// Reference implementation of historical C client chroot stripping (`sub_string`).
+/// Reference copy of the legacy C `sub_string`.
 ///
-/// Performs naive byte prefix stripping without verifying component delimiters, potentially
-/// bisecting znode path segments if a node name shares a common prefix with the chroot.
+/// The chroot matches only at a component boundary. An exact match gives `/`. Any other server
+/// path comes back unchanged. It sets `mismatch` unless it is the configuration node, because
+/// that node is not in the chroot namespace.
 pub fn strip_c<'a>(chroot: Option<&[u8]>, server: &'a [u8]) -> Stripped<'a> {
     let Some(root) = chroot else {
         return Stripped {
@@ -116,26 +117,25 @@ pub fn strip_c<'a>(chroot: Option<&[u8]>, server: &'a [u8]) -> Stripped<'a> {
         };
     };
     match server.strip_prefix(root) {
-        None => Stripped {
-            path: Cow::Borrowed(server),
-            mismatch: true,
-        },
         Some([]) => Stripped {
             path: Cow::Borrowed(b"/"),
             mismatch: false,
         },
-        Some(rest) => Stripped {
+        Some(rest) if rest.first() == Some(&b'/') => Stripped {
             path: Cow::Borrowed(rest),
             mismatch: false,
+        },
+        _ => Stripped {
+            path: Cow::Borrowed(server),
+            mismatch: !is_config_node(server),
         },
     }
 }
 
-/// Joins a client-supplied path with the active chroot prefix under legacy compatibility rules.
+/// Joins a client path with the chroot under the legacy C rules.
 ///
-/// Validates the resulting concatenated path against legacy naming rules (`isValidPath`).
-/// Returns an error if the path violates absolute formatting or escapes the chroot via sequential
-/// root creation.
+/// The join follows `prepend_chroot`, and the result must pass the legacy `isValidPath` check.
+/// A chroot of `/` is the same as no chroot, as in legacy C.
 pub fn join_legacy<'a>(
     chroot: Option<&[u8]>,
     path: &'a [u8],
@@ -143,19 +143,7 @@ pub fn join_legacy<'a>(
 ) -> Result<Cow<'a, [u8]>, JoinError> {
     let joined = match effective(chroot) {
         None => Cow::Borrowed(path),
-        Some(root) => {
-            if path.first() != Some(&b'/') {
-                return Err(JoinError::NotAbsolute);
-            }
-            if path == b"/" {
-                if is_sequence(mode) {
-                    return Err(JoinError::SequentialOnRoot);
-                }
-                Cow::Owned(root.to_vec())
-            } else {
-                prepend_c(Some(root), path)
-            }
-        }
+        Some(root) => prepend_c(Some(root), path, mode).ok_or(JoinError::NotAbsolute)?,
     };
     if is_valid_path(&joined, mode) {
         Ok(joined)
@@ -219,25 +207,6 @@ pub fn strip<'a>(chroot: Option<&[u8]>, server: &'a [u8]) -> Stripped<'a> {
             },
         },
     }
-}
-
-/// Strips the chroot prefix from a watcher event path, honoring dynamic configuration bypass rules.
-///
-/// When `config_bypass` is asserted, events delivered on `/zookeeper/config` are returned unaltered
-/// without triggering namespace mismatch flags.
-pub fn strip_event<'a>(
-    chroot: Option<&[u8]>,
-    server: &'a [u8],
-    config_bypass: bool,
-) -> Stripped<'a> {
-    let s = strip(chroot, server);
-    if config_bypass && s.mismatch && is_config_node(server) {
-        return Stripped {
-            path: Cow::Borrowed(server),
-            mismatch: false,
-        };
-    }
-    s
 }
 
 /// Strips the chroot prefix from a UTF-8 string path along component boundaries for native client

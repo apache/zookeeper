@@ -136,13 +136,13 @@ impl<W: Clone + Eq> LegacyWatchTable<W> {
     /// Checks whether the designated path has an active registration matching `watcher`
     /// (`containsWatcher`).
     ///
-    /// Passing `None` checks for the presence of any watch on the path, matching historical C
-    /// semantics.
+    /// A `None` watcher matches any watcher on the path. A path with no watchers matches
+    /// nothing, so a removal of all watchers reports `ZNOWATCHER`.
     pub fn contains(&self, path: &[u8], watcher: Option<&W>) -> bool {
-        let Some(w) = watcher else {
-            return true;
-        };
-        self.table.get(path).is_some_and(|list| list.contains(w))
+        self.table.get(path).is_some_and(|list| match watcher {
+            None => !list.is_empty(),
+            Some(w) => list.contains(w),
+        })
     }
 
     /// Deregisters a watcher handle from the path's registration list (`removeWatcher`).

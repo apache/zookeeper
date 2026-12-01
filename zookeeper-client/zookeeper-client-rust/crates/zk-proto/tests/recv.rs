@@ -34,8 +34,9 @@ use zk_jute::data::Stat;
 use zk_jute::handshake::CONNECT_RESPONSE_FRAME_LEN;
 use zk_jute::proto::{GetDataResponse, ReplyHeader};
 use zk_jute::{JBuffer, Record, encode_frame};
+use zk_proto::legacy::watchers::WATCH_TYPE_DATA;
 use zk_proto::{
-    Connection, Output, Reply, State,
+    Connection, LogArg, LogSite, Output, Reply, State,
     action::{ConnectStart, TransportFailure},
     compat::Compat,
     config::Config,
@@ -423,4 +424,124 @@ fn an_old_connect_response_in_a_whole_read_leaves_the_next_byte() {
     assert_eq!(r2.frames, 0);
     assert_eq!(r2.consumed, left);
     assert_eq!(c.first_read_hint(), 3);
+}
+
+/// Feeds one `GetData` reply for `xid` with an empty value into `c`.
+fn reply_get_data(c: &mut Connection<Tk>, xid: i32) {
+    let mut body = Vec::new();
+    ReplyHeader {
+        xid,
+        zxid: 9,
+        err: 0,
+    }
+    .encode(&mut body);
+    GetDataResponse {
+        data: JBuffer::Null,
+        stat: Stat::default(),
+    }
+    .encode(&mut body);
+    let mut frame = Vec::new();
+    encode_frame(&body, &mut frame);
+    let _ = c.handle_read(&frame, Millis(0));
+}
+
+fn get_data(watch: Option<u32>) -> Request<Tk> {
+    Request {
+        op: Op::GetData {
+            path: PathIn::Legacy(Some(b"/a".to_vec())),
+            watch,
+        },
+        token: 7,
+        route: Route::Queued,
+        defect: InputDefect::default(),
+    }
+}
+
+/// A local watch removal in the legacy profile uses one xid, as legacy C `aremove_watches`
+/// takes its xid before the local return.
+#[test]
+fn legacy_local_watch_removal_uses_an_xid() {
+    let mut c = connected();
+    let Ok(Submitted::Queued { xid }) = c.submit(get_data(Some(3)), Millis(0)) else {
+        panic!("submit");
+    };
+    assert_eq!(xid, 1);
+    send_all(&mut c);
+    reply_get_data(&mut c, xid);
+    let _ = drain(&mut c);
+    let remove = Request {
+        op: Op::RemoveWatches {
+            path: PathIn::Legacy(Some(b"/a".to_vec())),
+            wtype: WATCH_TYPE_DATA,
+            watcher: None,
+            local: true,
+            all: true,
+        },
+        token: 8,
+        route: Route::Queued,
+        defect: InputDefect::default(),
+    };
+    assert!(matches!(
+        c.submit(remove, Millis(0)),
+        Ok(Submitted::Local(8))
+    ));
+    let Ok(Submitted::Queued { xid }) = c.submit(get_data(None), Millis(0)) else {
+        panic!("submit");
+    };
+    assert_eq!(xid, 3);
+}
+
+/// The unexpected-response log line names the expected xid of the pending head first and the
+/// received xid second, as legacy C `zookeeper_process` does.
+#[test]
+fn xid_mismatch_logs_expected_then_received() {
+    let mut c = connected();
+    // Fifteen failed calls use xids 1 to 15 in the legacy profile, so the next request has 0x10.
+    for _ in 0..15 {
+        let bad = Request {
+            op: Op::Sync {
+                path: PathIn::Legacy(None),
+            },
+            token: 9,
+            route: Route::Queued,
+            defect: InputDefect::default(),
+        };
+        assert!(c.submit(bad, Millis(0)).is_err());
+    }
+    let Ok(Submitted::Queued { xid }) = c.submit(get_data(None), Millis(0)) else {
+        panic!("submit");
+    };
+    assert_eq!(xid, 0x10);
+    send_all(&mut c);
+    reply_get_data(&mut c, 0x7777);
+    let args = drain(&mut c)
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Log(r) if r.site == LogSite::SockUnexpectedXid => Some(r.args),
+            _ => None,
+        })
+        .expect("an unexpected-response log line");
+    assert_eq!(
+        args[args.len() - 2..],
+        [LogArg::I64(0x10), LogArg::I64(0x7777)]
+    );
+}
+
+/// Verifies that a reply with no pending request logs 0 as the expected xid and the received xid
+/// second.
+#[test]
+fn reply_without_a_request_logs_the_received_xid() {
+    let mut c = connected();
+    reply_get_data(&mut c, 0x4242);
+    let args = drain(&mut c)
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Log(r) if r.site == LogSite::SockUnexpectedXid => Some(r.args),
+            _ => None,
+        })
+        .expect("an unexpected-response log line");
+    assert_eq!(
+        args[args.len() - 2..],
+        [LogArg::I64(0), LogArg::I64(0x4242)]
+    );
 }

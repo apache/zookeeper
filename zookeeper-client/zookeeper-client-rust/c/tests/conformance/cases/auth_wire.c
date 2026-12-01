@@ -23,41 +23,32 @@
  * The handle connects through the wire-capture proxy (zkconf_wire.h), which
  * records outbound request frames and gates inbound server responses.
  *
- * Timing considerations: in the legacy mt library, calling zoo_add_auth on a connected handle
- * does not wake the I/O thread. Transmission of the AUTH frame is deferred until the next I/O
- * wakeup (at latest the T/3 ping timer, 5 s for T = 15 s), so waits for outbound AUTH frames
- * and completions allow up to 10 s. The Rust core wakes its I/O loop immediately. While non-
- * ping responses are held by the proxy, ping responses pass through and refresh the client's
- * receive timestamp so the 2T/3 receive timeout does not expire
- 
+ * Timing considerations: zoo_add_auth on a connected handle flushes the AUTH
+ * frame at once in st and wakes the I/O thread in mt, in both cores. While
+ * the proxy holds non-ping responses, ping responses pass through and refresh
+ * the receive timestamp. Thus the 2T/3 receive timeout does not expire.
+ *
  * Invariants:
- * - Upon reconnection, all registered credentials are re-sent ahead of
- *   the SetWatches frame and queued application requests.
- * - Ealling zoo_add_auth while in ZOO_ASSOCIATING_STATE without SASL enqueues an AUTH packet at
- *   the head of outgoing_queue in addition to registering the credential in auth_h. After the
- *   connect response arrives, send_auth_info prepends the auth list and SetWatches ahead of that
- *   queued packet, transmitting the new credential twice.
- * - The legacy core drains and completes all active auth callbacks upon receiving a single AUTH
- *   response, whereas the Rust core correlates and completes each auth callback one-for-one in
- *   wire order.
- * - When a valid digest auth is followed by an auth with an unrecognized scheme ("bogus") and
- *   both responses arrive prior to socket closure, the legacy core completes both callbacks
- *   with ZOK on the first response before transitioning to ZOO_AUTH_FAILED_STATE, whereas
- *   the Rust core completes the first with ZOK and the second with ZAUTHFAILED.
- * - When a valid digest auth and a rejected auth are registered while waiting for the connect
- *   response, reconnect replay sends them in LIFO order (rejected auth first). The legacy core
- *   completes both callbacks in list order upon the single ZAUTHFAILED response, whereas the
- *   Rust core completes the rejected auth first on its response and drains the
- *   remaining auth during AUTH_FAILED teardown.
+ * - zoo_add_auth sends an AUTH frame only in a connected state. It appends
+ *   the frame at the tail of the send queue, so the wire order is FIFO.
+ * - zoo_add_auth in ZOO_ASSOCIATING_STATE only stores the credential. The
+ *   resend after the connect response sends it once.
+ * - On reconnection, the client resends all registered credentials in
+ *   reverse registration order. They go ahead of the SetWatches frame and
+ *   the queued application requests: [a3 a2 a1 W q1 q2].
+ * - Each AUTH response completes only the oldest pending auth callback, with
+ *   the rc of that response.
+ * - A valid digest auth and then an auth with an unrecognized scheme
+ *   ("bogus") complete in order. The first gets ZOK and the second gets
+ *   ZAUTHFAILED.
+ * - A valid digest auth and a rejected auth can both register while the
+ *   client waits for the connect response. The resend sends the rejected
+ *   auth first. Its response completes it with ZAUTHFAILED. The AUTH_FAILED
+ *   teardown then completes the valid auth with ZAUTHFAILED.
  * - ZOOKEEPER-800: in the single threaded library, calling zoo_add_auth during
  *   the transient state-0 window following connection loss (before the next
  *   zookeeper_interest call transitions to ZOO_CONNECTING_STATE) returns
  *   ZINVALIDSTATE.
- *
- * Because the Rust mt core wakes its I/O loop immediately on each zoo_add_auth
- * call, two back-to-back calls may either be flushed individually in FIFO
- * order or coalesced in LIFO prepend order; the shared trace canonicalizes the
- * two frames in sorted order while DEV assertions verify per-core behavior.
  *
  * zkconf-flavors: mt st
  */
@@ -66,7 +57,6 @@
 #include "zkconf_wire.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static volatile int g_auth;
@@ -90,9 +80,9 @@ static int count(const volatile int *v)
 }
 
 /*
- * State tracking for per-core auth completion checks. Completions are recorded
- * in memory rather than emitted to the shared trace because completion ordering
- * differs between legacy and Rust cores.
+ * State tracking for the auth completion checks. The DEV assertions check the
+ * completions in memory, so the shared trace does not depend on callback
+ * timing.
  */
 struct dev_auth {
     const char *cred;
@@ -112,7 +102,7 @@ static struct dev_auth g_dev[DEV_AUTHS] = {
     {"e2:p", 0, 0, 0},
 };
 
-/* Monotonic sequence counter for per-core auth completions. */
+/* Monotonic sequence counter for the auth completions. */
 static volatile int g_dev_seq;
 
 static void dev_auth_cb(int rc, const void *d)
@@ -156,41 +146,6 @@ static void show_wire(const char *when)
 {
     char buf[ZKW_LABEL_CAP];
     zkc_ev("wire", "%s: %s", when, zkw_labels(buf, sizeof buf));
-}
-
-static int cmp_label(const void *a, const void *b)
-{
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
-/* Emits captured wire frame labels in lexicographical order. */
-static void show_wire_sorted(const char *when)
-{
-    char buf[ZKW_LABEL_CAP];
-    char out[ZKW_LABEL_CAP];
-    char *words[64];
-    char *save = NULL;
-    char *w;
-    size_t n = 0;
-    size_t i;
-    size_t used = 0;
-
-    zkw_labels(buf, sizeof buf);
-    for (w = strtok_r(buf, " ", &save); w != NULL && n < 64;
-         w = strtok_r(NULL, " ", &save)) {
-        words[n++] = w;
-    }
-    qsort(words, n, sizeof words[0], cmp_label);
-    out[0] = '\0';
-    for (i = 0; i < n; i++) {
-        int k = snprintf(out + used, sizeof out - used, "%s%s",
-                         i > 0 ? " " : "", words[i]);
-        if (k < 0 || (size_t)k >= sizeof out - used) {
-            break;
-        }
-        used += (size_t)k;
-    }
-    zkc_ev("wire", "%s (sorted): %s", when, out);
 }
 
 static void add_auth(zhandle_t *zh, const char *cred)
@@ -258,7 +213,7 @@ static void reconnect_order(zhandle_t *zh)
     aexists(zh, "q1", 0);
     aexists(zh, "q2", 0);
     add_auth(zh, "a3:p");
-    /* Verify that no application or auth frames precede the connect reply. */
+    /* No application or auth frame goes out before the connect reply. */
     (void)zkw_wait_count("A:a3", 1, 2000);
     show_wire("associating");
 
@@ -310,12 +265,8 @@ static void rejected_second(const char *px)
     }
     show_wire("rejected second");
     zkc_ev("ret", "zoo_state rej -> %s", zkc_state(zoo_state(zh)));
-    if (zkc_is_rust()) {
-        ok = dev_rc(2) == ZOK && dev_rc(3) == ZAUTHFAILED;
-    } else {
-        ok = dev_rc(2) == ZOK && dev_rc(3) == ZOK;
-    }
-    zkc_dev("DV-FIX-11", ok && dev_done(2) == 1 && dev_done(3) == 1,
+    ok = dev_rc(2) == ZOK && dev_rc(3) == ZAUTHFAILED;
+    zkc_dev("AUT-04", ok && dev_done(2) == 1 && dev_done(3) == 1,
             "c1 done=%d rc=%s c2 done=%d rc=%s", dev_done(2),
             zkc_rc(dev_rc(2)), dev_done(3), zkc_rc(dev_rc(3)));
     zkc_close(zh);
@@ -323,8 +274,8 @@ static void rejected_second(const char *px)
 
 /*
  * Queues a valid digest auth followed by a rejected scheme while the connect
- * response is held. Because send_auth_info prepends each entry to
- * outgoing_queue, the rejected scheme is transmitted first on the wire.
+ * response is held. Because send_auth_info prepends each entry to the send
+ * queue, the rejected scheme goes out first on the wire.
  */
 static void rejected_first(const char *px)
 {
@@ -356,13 +307,8 @@ static void rejected_first(const char *px)
     }
     zkc_ev("ret", "zoo_state fst -> %s", zkc_state(zoo_state(zh)));
     ok = dev_done(4) == 1 && dev_done(5) == 1 && dev_rc(4) == ZAUTHFAILED &&
-         dev_rc(5) == ZAUTHFAILED;
-    if (zkc_is_rust()) {
-        ok = ok && dev_seq(5) < dev_seq(4);
-    } else {
-        ok = ok && dev_seq(4) < dev_seq(5);
-    }
-    zkc_dev("DV-FIX-11", ok, "e1 seq=%d rc=%s e2 seq=%d rc=%s wire=%s",
+         dev_rc(5) == ZAUTHFAILED && dev_seq(5) < dev_seq(4);
+    zkc_dev("AUT-05", ok, "e1 seq=%d rc=%s e2 seq=%d rc=%s wire=%s",
             dev_seq(4), zkc_rc(dev_rc(4)), dev_seq(5), zkc_rc(dev_rc(5)),
             zkw_labels(labels, sizeof labels));
     zkc_close(zh);
@@ -376,8 +322,6 @@ int main(int argc, char **argv)
     int base;
     int n0;
     int n1;
-    int first;
-    char labels[ZKW_LABEL_CAP];
 
     zkc_init(argc, argv, "auth_wire", 1, "PER-ROLE", "ignore");
     px = zkw_start(zkc_host(0), -1);
@@ -419,37 +363,25 @@ int main(int argc, char **argv)
     zkw_budget(0);
     dev_add_auth(zh, "digest", 0);
     dev_add_auth(zh, "digest", 1);
-    /* Legacy mt may defer flushing the AUTH frames until the T/3 ping timer. */
     if (zkw_wait_count("A:b", 2, 10000) != 0) {
         zkc_fail("the auth frames did not reach the proxy");
     }
     n0 = count(&g_auth) - base;
     zkc_ev("ret", "auth completions held=%d", n0);
-    first = strstr(zkw_labels(labels, sizeof labels), "A:b2") == labels ? 1 : 0;
     zkw_budget(1);
-    /*
-     * Releasing one response completes one callback in Rust and both callbacks
-     * in a single pass in legacy C.
-     */
+    /* Releasing one response completes only the callback of b1. */
     (void)zkw_wait_int(&g_auth, base + 1, 10000);
     (void)zkw_wait_int(&g_auth, base + 2, 2000);
     n1 = count(&g_auth) - base;
-    if (zkc_is_rust()) {
-        zkc_dev("DV-FIX-11",
-                n0 == 0 && n1 == 1 && dev_done(first) == 1 &&
-                    dev_rc(first) == ZOK,
-                "held=%d after one reply=%d first=b%d done=%d", n0, n1,
-                first + 1, dev_done(first));
-    } else {
-        zkc_dev("DV-FIX-11", n0 == 0 && n1 == 2,
-                "held=%d after one reply=%d first=b%d", n0, n1, first + 1);
-    }
+    zkc_dev("AUT-03",
+            n0 == 0 && n1 == 1 && dev_done(0) == 1 && dev_rc(0) == ZOK,
+            "held=%d after one reply=%d b1 done=%d", n0, n1, dev_done(0));
     zkw_budget(-1);
     (void)zkw_wait_int(&g_auth, base + 2, 10000);
-    show_wire_sorted("two auths");
-    zkc_dev("DV-FIX-11",
+    show_wire("two auths");
+    zkc_dev("AUT-03",
             dev_done(0) == 1 && dev_done(1) == 1 && dev_rc(0) == ZOK &&
-                dev_rc(1) == ZOK,
+                dev_rc(1) == ZOK && dev_seq(0) < dev_seq(1),
             "b1 done=%d rc=%s b2 done=%d rc=%s", dev_done(0),
             zkc_rc(dev_rc(0)), dev_done(1), zkc_rc(dev_rc(1)));
 

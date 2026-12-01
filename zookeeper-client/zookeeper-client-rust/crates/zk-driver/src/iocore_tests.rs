@@ -2347,9 +2347,82 @@ fn send_from_peer(peer: &TcpSock, bytes: &[u8]) {
 /// semantics.
 fn add_auth_with(s: &Shared<TestTokens>, id: u64) {
     let cred = SecretBytes::from(b"u:p".to_vec());
+    let mut ob = Outbox::new();
     assert!(
-        s.add_auth(JString::from("digest"), cred, Some(AuthId::new(id)))
+        s.add_auth(
+            JString::from("digest"),
+            cred,
+            Some(AuthId::new(id)),
+            &mut ob
+        )
+        .is_ok()
+    );
+}
+
+/// Reports whether `ob` holds the send log of `zoo_add_auth`.
+fn has_add_auth_send(ob: &mut Outbox<TestTokens>) -> bool {
+    let mut found = false;
+    while let Some(item) = ob.pop() {
+        found |= matches!(&item, Item::Log(rec) if rec.site == LogSite::AddAuthSend);
+    }
+    found
+}
+
+/// Verifies that the mt add on an open session gives the send log to the caller thread.
+#[test]
+fn mt_add_auth_logs_on_the_caller_thread() {
+    let mut r = Rig::with_mode(false, vec![], Compat::LEGACY_C, DriverMode::MT);
+    r.flavor = Flavor::Mt;
+    r.plain_connected();
+    let (s, _host, _peer) = mt_handle(r);
+    let mut ob = Outbox::new();
+    let cred = SecretBytes::from(b"u:p".to_vec());
+    assert!(
+        s.add_auth(JString::from("digest"), cred, None, &mut ob)
             .is_ok()
+    );
+    assert!(has_add_auth_send(&mut ob));
+}
+
+/// Verifies that the st add on an open session logs the send and flushes the request on the
+/// caller thread.
+#[test]
+fn st_add_auth_flushes_on_the_caller_thread() {
+    let mut r = Rig::new(false, vec![]);
+    r.plain_connected();
+    let Rig {
+        env,
+        core,
+        io,
+        peer,
+        ..
+    } = r;
+    let p = crate::polled::Polled::new(core.into_inner(), env);
+    p.io.lock_owner().io = io;
+    let mut ob = p.outbox();
+    let cred = SecretBytes::from(b"u:p".to_vec());
+    assert!(
+        p.add_auth(JString::from("digest"), cred, None, &mut ob)
+            .is_ok()
+    );
+    assert!(has_add_auth_send(&mut ob));
+    let mut sent = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..100 {
+        match peer.recv(&mut buf) {
+            Ok(n) => sent.extend_from_slice(&buf[..n]),
+            Err(Errno::WOULDBLOCK | Errno::INTR) => {}
+            Err(e) => panic!("peer recv: {e}"),
+        }
+        if sent.len() >= 8 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        sent[4..8],
+        (-4_i32).to_be_bytes(),
+        "a SetAuth frame went out"
     );
 }
 

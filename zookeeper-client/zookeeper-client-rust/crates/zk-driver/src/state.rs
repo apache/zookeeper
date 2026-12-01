@@ -64,8 +64,8 @@ use std::sync::Arc;
 
 use zk_jute::JString;
 use zk_proto::{
-    AddAuthError, Connection, HostSpec, Millis, Request, SaslError, SaslStep, SecretBytes, Stage,
-    Stopped, SubmitError, Submitted, Tokens,
+    AddAuthError, AuthAdded, Connection, HostSpec, Millis, Request, SaslError, SaslStep,
+    SecretBytes, Stage, Stopped, SubmitError, Submitted, Tokens,
 };
 
 /// Result type returned when submitting an operation to the protocol state machine.
@@ -333,6 +333,24 @@ impl<T: Tokens> Core<T> {
     ) -> Result<(), AddAuthError<T>> {
         match self.conn.as_deref_mut() {
             Some(conn) => conn.add_auth(scheme, cred, done, now),
+            None => Err(AddAuthError { code, done }),
+        }
+    }
+
+    /// Enrolls an authentication credential and returns the send log to the caller.
+    ///
+    /// The legacy drivers use this so that the caller thread emits the send log, as
+    /// `zoo_add_auth` does. Returns an [`AddAuthError`] if the connection is already destroyed.
+    pub(crate) fn add_auth_logged_or(
+        &mut self,
+        scheme: JString,
+        cred: SecretBytes,
+        done: Option<T::Auth>,
+        now: Millis,
+        code: i32,
+    ) -> Result<AuthAdded, AddAuthError<T>> {
+        match self.conn.as_deref_mut() {
+            Some(conn) => conn.add_auth_logged(scheme, cred, done, now),
             None => Err(AddAuthError { code, done }),
         }
     }

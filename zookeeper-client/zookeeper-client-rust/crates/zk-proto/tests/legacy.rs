@@ -126,8 +126,7 @@ mod addrvec {
 /// Client chroot prefix composition and response path stripping rules.
 mod chroot {
     use zk_proto::legacy::chroot::{
-        CONFIG_NODE, JoinError, join_component, join_legacy, prepend_c, strip, strip_c,
-        strip_event, strip_str,
+        CONFIG_NODE, JoinError, join_component, join_legacy, prepend_c, strip, strip_c, strip_str,
     };
 
     fn p(c: &[u8]) -> Vec<u8> {
@@ -136,15 +135,35 @@ mod chroot {
 
     #[test]
     fn c_reference() {
-        assert_eq!(p(&prepend_c(Some(b"/app"), b"foo")), b"/appfoo".to_vec());
-        assert_eq!(p(&prepend_c(Some(b"/app"), b"x")), b"/app".to_vec());
-        assert_eq!(p(&prepend_c(Some(b"/app"), b"")), b"/app".to_vec());
-        assert_eq!(p(&prepend_c(None, b"x")), b"x".to_vec());
-        let s = strip_c(Some(b"/app"), b"/app2/x");
-        assert_eq!(p(&s.path), b"2/x".to_vec());
-        assert!(!s.mismatch);
-        assert_eq!(p(&strip_c(Some(b"/app"), b"/app").path), b"/".to_vec());
-        assert!(strip_c(Some(b"/app"), b"/other").mismatch);
+        let app = Some(&b"/app"[..]);
+        for bad in [&b"foo"[..], b"x", b"", b"2/x"] {
+            assert_eq!(prepend_c(app, bad, 0), None);
+            assert_eq!(prepend_c(app, bad, 2), None);
+        }
+        assert_eq!(prepend_c(None, b"x", 0).as_deref(), Some(&b"x"[..]));
+        assert_eq!(prepend_c(app, b"/", 0).as_deref(), Some(&b"/app"[..]));
+        for mode in [2, 3, 6] {
+            assert_eq!(prepend_c(app, b"/", mode).as_deref(), Some(&b"/app/"[..]));
+        }
+        assert_eq!(prepend_c(app, b"/x", 2).as_deref(), Some(&b"/app/x"[..]));
+        let s = strip_c(app, b"/app2/x");
+        assert_eq!(p(&s.path), b"/app2/x".to_vec());
+        assert!(s.mismatch);
+        assert_eq!(p(&strip_c(app, b"/app").path), b"/".to_vec());
+        assert_eq!(p(&strip_c(app, b"/app/x").path), b"/x".to_vec());
+        assert_eq!(
+            p(&strip_c(app, b"/app/0000000000").path),
+            b"/0000000000".to_vec()
+        );
+        assert!(strip_c(app, b"/other").mismatch);
+        // The configuration node is not in the chroot namespace, so it never logs.
+        for root in [&b"/app"[..], b"/zoo"] {
+            let s = strip_c(Some(root), CONFIG_NODE);
+            assert_eq!((p(&s.path), s.mismatch), (CONFIG_NODE.to_vec(), false));
+        }
+        let s = strip_c(Some(b"/zookeeper"), CONFIG_NODE);
+        assert_eq!((p(&s.path), s.mismatch), (b"/config".to_vec(), false));
+        assert!(!strip_c(None, b"x").mismatch);
     }
 
     #[test]
@@ -157,10 +176,18 @@ mod chroot {
             join_legacy(Some(b"/app"), b"", 0),
             Err(JoinError::NotAbsolute)
         );
-        assert_eq!(
-            join_legacy(Some(b"/app"), b"/", 2),
-            Err(JoinError::SequentialOnRoot)
-        );
+        for bad in [&b"2"[..], b"2/x", b"x/y"] {
+            assert_eq!(
+                join_legacy(Some(b"/app"), bad, 0),
+                Err(JoinError::NotAbsolute)
+            );
+        }
+        for mode in [2, 3, 6] {
+            assert_eq!(
+                join_legacy(Some(b"/app"), b"/", mode).map(|c| c.to_vec()),
+                Ok(b"/app/".to_vec())
+            );
+        }
         assert_eq!(
             join_legacy(Some(b"/app"), b"/", 0).map(|c| c.to_vec()),
             Ok(b"/app".to_vec())
@@ -191,8 +218,7 @@ mod chroot {
         assert_eq!(p(&strip(Some(b"/app"), b"/app/x").path), b"/x".to_vec());
         assert_eq!(p(&strip(Some(b"/app"), b"/app").path), b"/".to_vec());
         assert!(!strip(None, b"/x").mismatch);
-        assert!(strip_event(Some(b"/app"), CONFIG_NODE, false).mismatch);
-        assert!(!strip_event(Some(b"/app"), CONFIG_NODE, true).mismatch);
+        assert!(strip(Some(b"/app"), CONFIG_NODE).mismatch);
         assert_eq!(strip_str(Some("/app"), "/app/x"), ("/x", false));
         assert_eq!(strip_str(Some("/app"), "/app"), ("/", false));
         assert_eq!(strip_str(Some("/app"), "/apple"), ("/apple", true));
@@ -630,12 +656,14 @@ mod watchers {
         w.data.insert(b"/a", 1);
         w.data.insert(b"/a", 2);
         assert!(w.has_watcher(b"/a", WATCH_TYPE_DATA, Some(&1)));
-        assert!(w.has_watcher(b"/none", WATCH_TYPE_DATA, None));
+        assert!(!w.has_watcher(b"/none", WATCH_TYPE_DATA, None));
+        assert!(w.has_watcher(b"/a", WATCH_TYPE_DATA, None));
         assert!(!w.has_watcher(b"/a", 7, None));
         w.remove_watchers(b"/a", WATCH_TYPE_DATA, Some(&1));
         assert!(!w.has_watcher(b"/a", WATCH_TYPE_ANY, Some(&1)));
         w.remove_watchers(b"/a", WATCH_TYPE_DATA, Some(&2));
         assert!(w.data.is_empty());
+        assert!(!w.has_watcher(b"/a", WATCH_TYPE_ANY, None));
         w.child.insert(b"/c", 5);
         w.remove_watchers(b"/c", WATCH_TYPE_ANY, None);
         assert!(w.child.is_empty());

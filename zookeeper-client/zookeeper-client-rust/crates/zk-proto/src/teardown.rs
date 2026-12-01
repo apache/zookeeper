@@ -537,12 +537,12 @@ impl<T: Tokens> Connection<T> {
         self.continue_teardown(job, now);
     }
 
-    /// Initiates teardown due to an XID sequencing mismatch, formatting legacy log arguments with
-    /// the reply XID followed by the expected FIFO XID.
+    /// Initiates teardown due to an XID sequencing mismatch. The log line names the expected xid
+    /// of the pending head first and the received reply xid second, as legacy C does.
     pub(crate) fn teardown_xid_mismatch(
         &mut self,
-        reply_xid: i32,
-        head_xid: i32,
+        expected_xid: i32,
+        received_xid: i32,
         errno: i32,
         now: Millis,
     ) -> i32 {
@@ -550,8 +550,8 @@ impl<T: Tokens> Connection<T> {
             LogSite::SockUnexpectedXid,
             errno,
             vec![
-                LogArg::I64(i64::from(reply_xid)),
-                LogArg::I64(i64::from(head_xid)),
+                LogArg::I64(i64::from(expected_xid)),
+                LogArg::I64(i64::from(received_xid)),
             ],
         );
         self.teardown_with_line(Cause::XidMismatch, Some(line), now)
@@ -648,7 +648,7 @@ impl<T: Tokens> Connection<T> {
                 Some(T0Line::with(
                     LogSite::SockUnexpectedXid,
                     errno,
-                    vec![LogArg::I64(0), LogArg::I64(i64::from(head))],
+                    vec![LogArg::I64(i64::from(head)), LogArg::I64(0)],
                 ))
             }
             Cause::SessionExpired => Some(T0Line::with(

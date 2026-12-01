@@ -72,17 +72,6 @@ pub enum AuthCompletion {
     PerRequest,
 }
 
-/// Queue placement strategy for authentication packets submitted via `add_auth` on an active
-/// connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AuthInsert {
-    /// Inserted at the priority boundary ahead of unstarted pending requests, matching C client
-    /// priority insertion.
-    Priority,
-    /// Appended to the tail of the transmission queue in submission order.
-    Tail,
-}
-
 /// Transmission ordering applied when resending authentication packets during session
 /// re-establishment (`finalize_session_establishment`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,9 +175,14 @@ pub enum NegativeLen {
 /// Znode chroot prefix handling policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChrootPolicy {
-    /// Legacy C byte-level prefix concatenation with escape validation.
+    /// Legacy C `prepend_chroot` and `sub_string` rules. Client paths must be absolute, and a
+    /// sequential create of `/` makes a child of the chroot. Stripping matches only at a
+    /// component boundary. A server path outside the chroot stays raw and logs, except for the
+    /// configuration node.
     LegacyConcatNoEscape,
-    /// Strict path component boundary joining and prefix stripping.
+    /// Joins and strips the chroot prefix only at a path component boundary. This policy rejects
+    /// a sequential create of `/` under a chroot. A server path outside the chroot fails the reply
+    /// or drops the event.
     Component,
 }
 
@@ -234,9 +228,6 @@ pub struct Compat {
     pub sasl_failure: SaslFailure,
     /// Completion dispatch semantics for asynchronous `add_auth` submission tokens.
     pub auth_completion: AuthCompletion,
-    /// Outbound transmission queue placement policy for authentication frames submitted on active
-    /// connections.
-    pub auth_insert: AuthInsert,
     /// Rejects `add_auth` calls attempted while in `Closed` (0) state with `ZINVALIDSTATE`,
     /// conforming to ZOOKEEPER-800.
     pub auth_reject_closed: bool,
@@ -246,9 +237,6 @@ pub struct Compat {
     /// Outbound transmission ordering applied when resubmitting authentication frames during
     /// session resumption.
     pub auth_resend: AuthResend,
-    /// Re-transmits authentication packets during handshake finalization if submitted while
-    /// associating.
-    pub auth_dup_while_associating: bool,
     /// Underlying data structure backing client watch registrations.
     pub watch_table: WatchTable,
     /// Broadcasts session lifecycle events to all path-registered watchers in addition to the
@@ -263,6 +251,14 @@ pub struct Compat {
     /// Enables modern native protocol operations (such as container nodes, TTLs, and recursive
     /// watch removals).
     pub native_ops: bool,
+    /// Uses one request xid for each submitted call, as legacy C `get_xid` does. A call that
+    /// fails validation and a local watch removal also use an xid. When false, only a queued
+    /// request uses an xid.
+    pub xid_per_call: bool,
+    /// Accepts a multi reply whose result count differs from the operation count, as legacy C
+    /// `deserialize_multi` does. The request fails with `ZMARSHALLINGERROR` and the connection
+    /// stays up. When false, a count mismatch is a protocol error.
+    pub multi_count_lenient: bool,
     /// Maximum allowable wire frame length in bytes, or `None` for unbounded frames.
     pub max_frame_len: Option<u32>,
     /// Criteria for classifying a handshake response as a session expiration.
@@ -306,16 +302,16 @@ impl Compat {
         addr_eq: AddrEq::IpAndPort,
         sasl_failure: SaslFailure::Teardown,
         auth_completion: AuthCompletion::PerRequest,
-        auth_insert: AuthInsert::Priority,
         auth_reject_closed: true,
         auth_lockpoints: true,
         auth_resend: AuthResend::LegacyReverseFront,
-        auth_dup_while_associating: true,
         watch_table: WatchTable::LegacyHashtable,
         session_fanout_to_path_watchers: true,
         clear_watches_on_expiry: false,
         set_watches_batch: Some(SET_WATCHES_BATCH),
         native_ops: false,
+        xid_per_call: true,
+        multi_count_lenient: true,
         max_frame_len: None,
         expiry: ExpiryRule::Legacy,
         dns_failure: DnsFailure::LegacyRcPreserved,
@@ -338,16 +334,16 @@ impl Compat {
         addr_eq: AddrEq::IpAndPort,
         sasl_failure: SaslFailure::Teardown,
         auth_completion: AuthCompletion::PerRequest,
-        auth_insert: AuthInsert::Tail,
         auth_reject_closed: false,
         auth_lockpoints: false,
         auth_resend: AuthResend::Forward,
-        auth_dup_while_associating: false,
         watch_table: WatchTable::Ordered,
         session_fanout_to_path_watchers: false,
         clear_watches_on_expiry: true,
         set_watches_batch: Some(SET_WATCHES_BATCH),
         native_ops: true,
+        xid_per_call: false,
+        multi_count_lenient: false,
         max_frame_len: Some(NATIVE_MAX_FRAME_LEN),
         expiry: ExpiryRule::Java,
         dns_failure: DnsFailure::UseLastGood,
@@ -381,13 +377,14 @@ mod tests {
         assert_eq!(l.addr_eq, AddrEq::IpAndPort);
         assert!(l.emits_lockpoints());
         assert!(!n.emits_lockpoints());
-        // Both profiles resolve each authentication completion token upon receiving its
-        // corresponding reply, while LEGACY_C preserves C client semantics for remaining auth
-        // parameters.
+        // Both profiles complete each authentication token on its own reply. LEGACY_C keeps the
+        // C client resend order and state checks.
         assert_eq!(l.auth_completion, n.auth_completion);
-        assert_eq!(l.auth_insert, AuthInsert::Priority);
-        assert_eq!(n.auth_insert, AuthInsert::Tail);
+        assert_eq!(l.auth_resend, AuthResend::LegacyReverseFront);
+        assert_eq!(n.auth_resend, AuthResend::Forward);
         assert!(l.auth_reject_closed && !n.auth_reject_closed);
+        assert!(l.xid_per_call && !n.xid_per_call);
+        assert!(l.multi_count_lenient && !n.multi_count_lenient);
         assert_ne!(l, n);
     }
 }

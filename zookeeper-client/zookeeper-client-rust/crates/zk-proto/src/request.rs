@@ -27,6 +27,7 @@ use zk_jute::data::ACL;
 use zk_jute::{JBuffer, JString, JVec};
 
 use crate::hooks::Tokens;
+use crate::log::LogRecord;
 
 /// Execution path and dispatch strategy for delivering request completion results
 /// back to the application layer.
@@ -457,6 +458,20 @@ pub struct AddAuthError<T: Tokens> {
     pub code: i32,
     /// Authentication completion token returned to caller ownership, if one was provided.
     pub done: Option<T::Auth>,
+}
+
+/// Result of an accepted `add_auth` call that returns its send log to the caller.
+///
+/// The legacy C client logs the send on the thread that calls `zoo_add_auth`. A driver uses
+/// this record to emit the log on that thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthAdded {
+    /// True when the connection queued a `SetAuth` frame on the current session. False when the
+    /// connection only stores the credential until the next session opens.
+    pub sent: bool,
+    /// The send log record. It is `None` when the connection queues no frame or the log filter
+    /// rejects the record.
+    pub log: Option<LogRecord>,
 }
 
 impl<T: Tokens> fmt::Debug for Request<T>
