@@ -38,15 +38,18 @@
 set -eu
 
 if [ $# -lt 7 ]; then
-    echo "usage: $0 TESTS_DIR PORT DOWN_PORT SSL_PORT CERT_DIR QUORUM_BASE OUTPUT..." >&2
-    exit 2
+  echo "usage: $0 TESTS_DIR PORT DOWN_PORT SSL_PORT CERT_DIR QUORUM_BASE OUTPUT..." >&2
+  exit 2
 fi
 tests=$1 port=$2 down=$3 ssl=$4 certs=$5 quorum=$6
 shift 6
 for v in "$port" "$down" "$ssl" "$quorum"; do
-    case $v in
-    '' | *[!0-9]*) echo "gen-sources.sh: $v is not a port number" >&2; exit 2 ;;
-    esac
+  case $v in
+    '' | *[!0-9]*)
+      echo "gen-sources.sh: $v is not a port number" >&2
+      exit 2
+      ;;
+  esac
 done
 omit="$(dirname "$0")/omit-cases.txt"
 
@@ -59,11 +62,11 @@ s|:22281|:$ssl|g
 s|/tmp/certs/|$certs_esc/|g"
 cases=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$omit")
 for c in $cases; do
-    script="$script
+  script="$script
 /^[[:space:]]*CPPUNIT_TEST($c);/d"
 done
 if [ "$quorum" -gt 0 ]; then
-    script="$script
+  script="$script
 s|CLIENT_PORT_BASE = 4000;|CLIENT_PORT_BASE = $quorum;|
 s|SERVER_PORT_BASE = 2000;|SERVER_PORT_BASE = $((quorum + 3));|
 s|ELECTION_PORT_BASE = 3000;|ELECTION_PORT_BASE = $((quorum + 6));|"
@@ -74,28 +77,31 @@ fi
 # re-enable omitted internal tests.
 found=
 for out in "$@"; do
-    in="$tests/$(basename "$out")"
-    mkdir -p "$(dirname "$out")"
-    sed -e "$script" "$in" >"$out.tmp"
-    for c in $cases; do
-        if grep -q "CPPUNIT_TEST($c);" "$in"; then
-            found="$found $c"
-        fi
-    done
-    if [ "$quorum" -gt 0 ] && [ "$(basename "$out")" = ZooKeeperQuorumServer.h ]; then
-        for b in "CLIENT_PORT_BASE = $quorum;" "SERVER_PORT_BASE = $((quorum + 3));" \
-            "ELECTION_PORT_BASE = $((quorum + 6));"; do
-            if ! grep -q "$b" "$out.tmp"; then
-                echo "gen-sources.sh: $in has no legacy line for $b" >&2
-                exit 1
-            fi
-        done
+  in="$tests/$(basename "$out")"
+  mkdir -p "$(dirname "$out")"
+  sed -e "$script" "$in" >"$out.tmp"
+  for c in $cases; do
+    if grep -q "CPPUNIT_TEST($c);" "$in"; then
+      found="$found $c"
     fi
-    mv "$out.tmp" "$out"
+  done
+  if [ "$quorum" -gt 0 ] && [ "$(basename "$out")" = ZooKeeperQuorumServer.h ]; then
+    for b in "CLIENT_PORT_BASE = $quorum;" "SERVER_PORT_BASE = $((quorum + 3));" \
+      "ELECTION_PORT_BASE = $((quorum + 6));"; do
+      if ! grep -q "$b" "$out.tmp"; then
+        echo "gen-sources.sh: $in has no legacy line for $b" >&2
+        exit 1
+      fi
+    done
+  fi
+  mv "$out.tmp" "$out"
 done
 for c in $cases; do
-    case " $found " in
+  case " $found " in
     *" $c "*) ;;
-    *) echo "gen-sources.sh: no source registers the omitted case $c" >&2; exit 1 ;;
-    esac
+    *)
+      echo "gen-sources.sh: no source registers the omitted case $c" >&2
+      exit 1
+      ;;
+  esac
 done

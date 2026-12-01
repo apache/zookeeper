@@ -63,7 +63,7 @@ struct Run {
 /// - `zk-driver`: Evaluates connection and state-machine logic under the `std-thread` backend.
 ///   The `tokio` runtime is excluded because Miri lacks system epoll/kqueue emulation on macOS.
 /// - `zk-driver-tls`: Targets pure-Rust cryptographic routines (X.509 parsing, DER decoding,
-///   PEM unmarshaling) using the `ring` provider facade while skipping native assembly paths.
+///   PEM unmarshalling) using the `ring` provider facade while skipping native assembly paths.
 /// - `zk-client`: Covers API types, value serialization, and sessionless integration tests.
 ///   Full live sessions require driver waker pipe descriptors (`fcntl(F_SETFD)`), which are
 ///   unsupported under Miri; end-to-end driver protocol mechanics are verified via mock sockets.

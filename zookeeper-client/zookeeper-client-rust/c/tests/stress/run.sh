@@ -85,105 +85,141 @@ SSL=""
 OUT="${TMPDIR:-/tmp}/zk-close-stress"
 
 usage() {
-    sed -n '/^# Usage:/,/^# Platforms:/p' "$0" | sed 's/^# \{0,1\}//' >&2
-    exit 2
+  sed -n '/^# Usage:/,/^# Platforms:/p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
 }
 
 while [ $# -gt 0 ]; do
-    case "$1" in
-    --lib) LIB="${2:-}"; shift 2 ;;
-    --host) HOST="${2:-}"; shift 2 ;;
-    --flavor) FL="${2:-}"; shift 2 ;;
-    --iterations) ITER="${2:-}"; shift 2 ;;
-    --seeds) SEEDS="${2:-}"; shift 2 ;;
-    --burn) BURN="${2:-}"; shift 2 ;;
-    --ssl) SSL="${2:-}"; shift 2 ;;
-    --out) OUT="${2:-}"; shift 2 ;;
-    -h|--help) usage ;;
-    *) echo "run.sh: unknown option $1" >&2; usage ;;
-    esac
+  case "$1" in
+    --lib)
+      LIB="${2:-}"
+      shift 2
+      ;;
+    --host)
+      HOST="${2:-}"
+      shift 2
+      ;;
+    --flavor)
+      FL="${2:-}"
+      shift 2
+      ;;
+    --iterations)
+      ITER="${2:-}"
+      shift 2
+      ;;
+    --seeds)
+      SEEDS="${2:-}"
+      shift 2
+      ;;
+    --burn)
+      BURN="${2:-}"
+      shift 2
+      ;;
+    --ssl)
+      SSL="${2:-}"
+      shift 2
+      ;;
+    --out)
+      OUT="${2:-}"
+      shift 2
+      ;;
+    -h | --help) usage ;;
+    *)
+      echo "run.sh: unknown option $1" >&2
+      usage
+      ;;
+  esac
 done
 [ -n "$LIB" ] && [ -n "$HOST" ] || usage
-case "$FL" in mt|st) ;; *) echo "run.sh: --flavor must be mt or st" >&2; exit 2 ;; esac
-case "$BURN" in ''|*[!0-9]*) echo "run.sh: --burn needs a number" >&2; exit 2 ;; esac
+case "$FL" in mt | st) ;; *)
+  echo "run.sh: --flavor must be mt or st" >&2
+  exit 2
+  ;;
+esac
+case "$BURN" in '' | *[!0-9]*)
+  echo "run.sh: --burn needs a number" >&2
+  exit 2
+  ;;
+esac
 if [ ! -d "$LIB" ]; then
-    echo "run.sh: --lib $LIB is not a directory" >&2
-    exit 2
+  echo "run.sh: --lib $LIB is not a directory" >&2
+  exit 2
 fi
 LIB="$(cd "$LIB" && pwd)"
 if [ ! -f "$CDIR/generated/zookeeper.jute.h" ]; then
-    echo "run.sh: $CDIR/generated has no jute header; generate the jute sources first" >&2
-    exit 2
+  echo "run.sh: $CDIR/generated has no jute header; generate the jute sources first" >&2
+  exit 2
 fi
 
 mkdir -p "$OUT" || exit 2
 BIN="$OUT/close_stress_$FL"
 CFLAGS=(-std=c99 -Wall -Wextra -Werror -O2 -I"$CDIR/include" -I"$CDIR/generated")
 if [ "$FL" = mt ]; then
-    CFLAGS+=(-DTHREADED)
+  CFLAGS+=(-DTHREADED)
 fi
 CERT=""
 if [ -n "$SSL" ]; then
-    SSL="$(cd "$SSL" && pwd)" || exit 2
-    CFLAGS+=(-DHAVE_OPENSSL_H)
-    # `zookeeper.h` includes `<openssl/ossl_typ.h>` when `HAVE_OPENSSL_H` is defined.
-    if [ -n "${OPENSSL_PREFIX:-}" ]; then
-        CFLAGS+=(-I"$OPENSSL_PREFIX/include")
-    elif pkg-config --exists openssl 2>/dev/null; then
-        read -r -a ossl <<<"$(pkg-config --cflags openssl)"
-        CFLAGS+=("${ossl[@]+"${ossl[@]}"}")
-    elif [ -d /opt/homebrew/opt/openssl@3/include ]; then
-        CFLAGS+=(-I/opt/homebrew/opt/openssl@3/include)
-    fi
-    CERT="$SSL/root.crt,$SSL/client.crt,$SSL/clientkey.pem,password"
+  SSL="$(cd "$SSL" && pwd)" || exit 2
+  CFLAGS+=(-DHAVE_OPENSSL_H)
+  # `zookeeper.h` includes `<openssl/ossl_typ.h>` when `HAVE_OPENSSL_H` is defined.
+  if [ -n "${OPENSSL_PREFIX:-}" ]; then
+    CFLAGS+=(-I"$OPENSSL_PREFIX/include")
+  elif pkg-config --exists openssl 2>/dev/null; then
+    read -r -a ossl <<<"$(pkg-config --cflags openssl)"
+    CFLAGS+=("${ossl[@]+"${ossl[@]}"}")
+  elif [ -d /opt/homebrew/opt/openssl@3/include ]; then
+    CFLAGS+=(-I/opt/homebrew/opt/openssl@3/include)
+  fi
+  CERT="$SSL/root.crt,$SSL/client.crt,$SSL/clientkey.pem,password"
 fi
 # Link `-ldl` on Linux for `dladdr` compatibility on glibc versions prior to 2.34.
 LIBS=(-lzookeeper_"$FL" -lpthread)
 if [ "$(uname -s)" = Linux ]; then
-    LIBS+=(-ldl)
+  LIBS+=(-ldl)
 fi
 if ! cc "${CFLAGS[@]}" "$HERE/close_stress.c" -L"$LIB" "${LIBS[@]}" -o "$BIN"; then
-    echo "run.sh: compile of close_stress.c failed" >&2
-    exit 2
+  echo "run.sh: compile of close_stress.c failed" >&2
+  exit 2
 fi
 
 # Terminate background CPU-burn worker processes by PID on script exit.
 BURNERS=()
+# shellcheck disable=SC2329 # The EXIT trap calls this function.
 stop_burners() {
-    local p
-    for p in "${BURNERS[@]+"${BURNERS[@]}"}"; do
-        kill "$p" 2>/dev/null
-    done
-    for p in "${BURNERS[@]+"${BURNERS[@]}"}"; do
-        wait "$p" 2>/dev/null
-    done
-    BURNERS=()
+  local p
+  for p in "${BURNERS[@]+"${BURNERS[@]}"}"; do
+    kill "$p" 2>/dev/null
+  done
+  for p in "${BURNERS[@]+"${BURNERS[@]}"}"; do
+    wait "$p" 2>/dev/null
+  done
+  BURNERS=()
 }
 trap stop_burners EXIT
 trap 'exit 130' INT TERM
 NICE=()
 if [ "$BURN" -gt 0 ]; then
-    for _ in $(seq "$BURN"); do
-        bash -c 'while :; do :; done' &
-        BURNERS+=("$!")
-    done
-    NICE=(nice -n 15)
+  for _ in $(seq "$BURN"); do
+    bash -c 'while :; do :; done' &
+    BURNERS+=("$!")
+  done
+  NICE=(nice -n 15)
 fi
 
 # Invoke `env` inside `nice` so macOS SIP does not strip `DYLD_LIBRARY_PATH`
 # across the `/usr/bin/nice` execution boundary.
 fail=0
 for seed in $SEEDS; do
-    log="$OUT/$FL-$seed.log"
-    "${NICE[@]+"${NICE[@]}"}" env DYLD_LIBRARY_PATH="$LIB" LD_LIBRARY_PATH="$LIB" \
-        STRESS_EXPECT_DIR="$LIB" ${CERT:+STRESS_CERT="$CERT"} \
-        "$BIN" "$HOST" "$ITER" "$seed" >"$log" 2>&1
-    rc=$?
-    summary="$(grep '^seed=' "$log" || true)"
-    echo "${summary:-seed=$seed: no summary (exit $rc), see $log}"
-    if [ "$rc" -ne 0 ]; then
-        fail=1
-        [ "$rc" -eq 2 ] && tail -n 5 "$log" >&2
-    fi
+  log="$OUT/$FL-$seed.log"
+  "${NICE[@]+"${NICE[@]}"}" env DYLD_LIBRARY_PATH="$LIB" LD_LIBRARY_PATH="$LIB" \
+    STRESS_EXPECT_DIR="$LIB" ${CERT:+STRESS_CERT="$CERT"} \
+    "$BIN" "$HOST" "$ITER" "$seed" >"$log" 2>&1
+  rc=$?
+  summary="$(grep '^seed=' "$log" || true)"
+  echo "${summary:-seed=$seed: no summary (exit $rc), see $log}"
+  if [ "$rc" -ne 0 ]; then
+    fail=1
+    [ "$rc" -eq 2 ] && tail -n 5 "$log" >&2
+  fi
 done
 exit "$fail"

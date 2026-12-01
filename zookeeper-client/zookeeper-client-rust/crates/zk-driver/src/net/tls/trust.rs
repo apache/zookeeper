@@ -178,7 +178,7 @@ impl TrustedCert {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Undecided {
     origin: Origin,
-    /// Canonical subject DN bytes, or `None` if the input subject is entirely unparseable.
+    /// Canonical subject DN bytes, or `None` if the input subject is entirely unparsable.
     subject: Option<Vec<u8>>,
     /// Indicates whether OpenSSL considers this input a selectable issuer candidate.
     selectable: bool,
@@ -627,7 +627,7 @@ fn split_cert(body: &[u8]) -> Option<(&[u8], &[u8])> {
     body.split_at_checked(cut)
 }
 
-/// Discriminates between certificates parsed by `LegacyCert` and unparseable undecided inputs.
+/// Discriminates between certificates parsed by `LegacyCert` and unparsable undecided inputs.
 enum Input {
     /// Fully parsed certificate record.
     Cert(TrustedCert),

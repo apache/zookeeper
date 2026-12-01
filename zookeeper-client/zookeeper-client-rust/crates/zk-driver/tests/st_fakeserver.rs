@@ -16,7 +16,7 @@
 
 //! Integration testing of the single threaded polled driver against `zk-fakeserver`.
 //!
-//! Validates execution under external, applicatio managed event loop scheduling mirroring
+//! Validates execution under external, application-managed event loop scheduling mirroring
 //! `libzookeeper_st`: readiness interest computation, descriptor polling, readiness event
 //! dispatching, reentrant outbox event draining, and failover across connection refusal
 //! conditions.

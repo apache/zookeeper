@@ -45,17 +45,29 @@ LIBDIR=
 WORK=
 
 while [[ $# -gt 0 ]]; do
-    case $1 in
-    --libdir) LIBDIR=$2; shift 2 ;;
-    --workdir) WORK=$2; shift 2 ;;
-    --) shift; break ;;
-    -*) echo "run-public.sh: unknown option $1" >&2; exit 2 ;;
+  case $1 in
+    --libdir)
+      LIBDIR=$2
+      shift 2
+      ;;
+    --workdir)
+      WORK=$2
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "run-public.sh: unknown option $1" >&2
+      exit 2
+      ;;
     *) break ;;
-    esac
+  esac
 done
 if [[ $# -lt 1 ]]; then
-    echo "usage: $0 [--libdir DIR] [--workdir DIR] BINARY [TEST_NAME]" >&2
-    exit 2
+  echo "usage: $0 [--libdir DIR] [--workdir DIR] BINARY [TEST_NAME]" >&2
+  exit 2
 fi
 BIN="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 shift
@@ -66,7 +78,7 @@ mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
 export ZKTEST_SERVER_DIR="$WORK/server"
 if [[ ${ZKTEST_RO_PORT_BASE:-0} != 0 ]]; then
-    export ZKTEST_RO_PORT_BASE
+  export ZKTEST_RO_PORT_BASE
 fi
 
 # `TestReconfigServer` invokes `$ZKROOT/bin/zkServer.sh` and writes quorum state
@@ -79,25 +91,26 @@ ln -sfn "$REPO/bin" "$ROOT/bin"
 ln -sfn "$REPO/zookeeper-server" "$ROOT/zookeeper-server"
 cp "$REPO/conf/logback.xml" "$ROOT/conf/logback.xml"
 # Append to any `SERVER_JVMFLAGS` set by `TestReconfigServer` per quorum member.
+# shellcheck disable=SC2016 # java.env expands SERVER_JVMFLAGS later.
 echo 'SERVER_JVMFLAGS="${SERVER_JVMFLAGS:-} -Dzookeeper.admin.enableServer=false"' \
-    >"$ROOT/conf/java.env"
+  >"$ROOT/conf/java.env"
 export ZKROOT="$ROOT"
 export ZOOCFGDIR="$ROOT/conf"
 
 cleanup() {
-    "$HERE/zkServer.sh" stop >/dev/null 2>&1 || true
-    local conf
-    for conf in "$ROOT"/build/test/test-cppunit/conf/*.conf; do
-        [[ -f $conf ]] || continue
-        "$ROOT/bin/zkServer.sh" stop "$conf" >/dev/null 2>&1 || true
-    done
+  "$HERE/zkServer.sh" stop >/dev/null 2>&1 || true
+  local conf
+  for conf in "$ROOT"/build/test/test-cppunit/conf/*.conf; do
+    [[ -f $conf ]] || continue
+    "$ROOT/bin/zkServer.sh" stop "$conf" >/dev/null 2>&1 || true
+  done
 }
 trap cleanup EXIT
 
 if [[ -n $LIBDIR ]]; then
-    LIBDIR="$(cd "$LIBDIR" && pwd)"
-    export DYLD_LIBRARY_PATH="$LIBDIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-    export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  LIBDIR="$(cd "$LIBDIR" && pwd)"
+  export DYLD_LIBRARY_PATH="$LIBDIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+  export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
 cd "$WORK"

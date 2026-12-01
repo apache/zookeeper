@@ -73,102 +73,102 @@ DIR="${ZKTEST_SERVER_DIR:-${TMPDIR:-/tmp}/zktest-public-$ZOOPORT}"
 LOG="$DIR/wrapper.log"
 
 if [[ $# -lt 1 ]]; then
-    echo "usage: $0 startClean|start|startCleanReadOnly" \
-        "|startRequireSASLAuth [jaasConf] [readOnly]|stop" >&2
-    exit 2
+  echo "usage: $0 startClean|start|startCleanReadOnly" \
+    "|startRequireSASLAuth [jaasConf] [readOnly]|stop" >&2
+  exit 2
 fi
 mkdir -p "$DIR"
 
 # The read-only test configures a 3-node quorum where only server.1 is started.
 # Upstream legacy ports default to 22881-22883 (quorum) and 33881-33883 (election).
 if [[ ${ZKTEST_RO_PORT_BASE:-0} != 0 ]]; then
-    RO_QUORUM=$ZKTEST_RO_PORT_BASE
-    RO_ELECTION=$((ZKTEST_RO_PORT_BASE + 3))
+  RO_QUORUM=$ZKTEST_RO_PORT_BASE
+  RO_ELECTION=$((ZKTEST_RO_PORT_BASE + 3))
 else
-    RO_QUORUM=22881
-    RO_ELECTION=33881
+  RO_QUORUM=22881
+  RO_ELECTION=33881
 fi
 
 stop_server() {
-    "$SERVER_SCRIPT" stop "$ZOOPORT" "$DIR" >>"$LOG" 2>&1
+  "$SERVER_SCRIPT" stop "$ZOOPORT" "$DIR" >>"$LOG" 2>&1
 }
 
 # Emits baseline `zoo.cfg` properties matching upstream `tests/zoo.cfg` (with
 # `tickTime=500` and session timeout bounds of 2..20 ticks), appending Netty TLS
 # settings when `SSL_PORT` is enabled.
 base_props() {
-    printf '%s\n' "tickTime=500" "initLimit=10" "syncLimit=5" \
-        "maxClientCnxns=$ZKMAXCNXNS" "localSessionsEnabled=true" \
-        "minSessionTimeout=1000" "maxSessionTimeout=10000" \
-        "serverCnxnFactory=org.apache.zookeeper.server.NettyServerCnxnFactory"
-    if [[ $SSL_PORT != 0 ]]; then
-        printf '%s\n' "secureClientPort=$SSL_PORT" "ssl.clientAuth=$CLIENT_AUTH" \
-            "ssl.keyStore.location=$CERT_DIR/server.jks" \
-            "ssl.keyStore.password=password" \
-            "ssl.trustStore.location=$CERT_DIR/servertrust.jks" \
-            "ssl.trustStore.password=password"
-    fi
+  printf '%s\n' "tickTime=500" "initLimit=10" "syncLimit=5" \
+    "maxClientCnxns=$ZKMAXCNXNS" "localSessionsEnabled=true" \
+    "minSessionTimeout=1000" "maxSessionTimeout=10000" \
+    "serverCnxnFactory=org.apache.zookeeper.server.NettyServerCnxnFactory"
+  if [[ $SSL_PORT != 0 ]]; then
+    printf '%s\n' "secureClientPort=$SSL_PORT" "ssl.clientAuth=$CLIENT_AUTH" \
+      "ssl.keyStore.location=$CERT_DIR/server.jks" \
+      "ssl.keyStore.password=password" \
+      "ssl.trustStore.location=$CERT_DIR/servertrust.jks" \
+      "ssl.trustStore.password=password"
+  fi
 }
 
 # Generates test certificates via `gencerts.sh` if `CERT_DIR/server.jks` is
 # absent. Existing keystores are preserved. If certificate generation fails,
 # TLS is disabled so non-TLS test cases can still proceed.
 ensure_certs() {
-    [[ $SSL_PORT != 0 ]] || return 0
-    [[ -f $CERT_DIR/server.jks ]] && return 0
-    mkdir -p "$CERT_DIR"
-    cp "$CDIR/ssl/gencerts.sh" "$CERT_DIR/"
-    if ! (cd "$CERT_DIR" && ./gencerts.sh tests.zookeeper.apache.org \
-        >gencerts.stdout 2>gencerts.stderr); then
-        echo "zkServer.sh: gencerts.sh failed; disabling secure port" \
-            "(see $CERT_DIR/gencerts.stderr)" >&2
-        rm -f "$CERT_DIR/server.jks"
-        SSL_PORT=0
-    fi
+  [[ $SSL_PORT != 0 ]] || return 0
+  [[ -f $CERT_DIR/server.jks ]] && return 0
+  mkdir -p "$CERT_DIR"
+  cp "$CDIR/ssl/gencerts.sh" "$CERT_DIR/"
+  if ! (cd "$CERT_DIR" && ./gencerts.sh tests.zookeeper.apache.org \
+    >gencerts.stdout 2>gencerts.stderr); then
+    echo "zkServer.sh: gencerts.sh failed; disabling secure port" \
+      "(see $CERT_DIR/gencerts.stderr)" >&2
+    rm -f "$CERT_DIR/server.jks"
+    SSL_PORT=0
+  fi
 }
 
 read_only_props() {
-    local i
-    for i in 1 2 3; do
-        echo "server.$i=localhost:$((RO_QUORUM + i - 1)):$((RO_ELECTION + i - 1))"
-    done
+  local i
+  for i in 1 2 3; do
+    echo "server.$i=localhost:$((RO_QUORUM + i - 1)):$((RO_ELECTION + i - 1))"
+  done
 }
 
 # Polls a 4-letter word command (`cmd`) up to 150 times (0.2 s interval) until
 # the response contains `want`.
 wait_4lw() {
-    local cmd=$1 want=$2 n
-    for n in $(seq 1 150); do
-        if echo "$cmd" | nc -w 1 127.0.0.1 "$ZOOPORT" 2>/dev/null | grep -q "$want"; then
-            return 0
-        fi
-        sleep 0.2
-    done
-    echo "zkServer.sh: no '$want' reply to '$cmd' on port $ZOOPORT; see $DIR" >&2
-    return 1
+  local cmd=$1 want=$2 _
+  for _ in $(seq 1 150); do
+    if echo "$cmd" | nc -w 1 127.0.0.1 "$ZOOPORT" 2>/dev/null | grep -q "$want"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "zkServer.sh: no '$want' reply to '$cmd' on port $ZOOPORT; see $DIR" >&2
+  return 1
 }
 
 start_server() {
-    local props=$1 jvm=$2
-    if nc -z 127.0.0.1 "$ZOOPORT" 2>/dev/null; then
-        echo "zkServer.sh: another process listens on port $ZOOPORT" >&2
-        return 1
-    fi
-    ZK_TEST_SERVER_PROPS="$props" ZK_TEST_SERVER_JVM_OPTS="$jvm" \
-        "$SERVER_SCRIPT" start "$ZOOPORT" "$DIR" >>"$LOG" 2>&1 || {
-        echo "zkServer.sh: the server did not start; see $DIR/server.out" >&2
-        return 1
-    }
-    # `test-server.sh` waits only for the plaintext client port; wait for the
-    # Netty TLS listener as well when `SSL_PORT` is configured.
-    if [[ $SSL_PORT != 0 ]]; then
-        local n
-        for n in $(seq 1 100); do
-            nc -z 127.0.0.1 "$SSL_PORT" 2>/dev/null && break
-            sleep 0.1
-        done
-    fi
-    echo -n " ZooKeeper server started"
+  local props=$1 jvm=$2
+  if nc -z 127.0.0.1 "$ZOOPORT" 2>/dev/null; then
+    echo "zkServer.sh: another process listens on port $ZOOPORT" >&2
+    return 1
+  fi
+  ZK_TEST_SERVER_PROPS="$props" ZK_TEST_SERVER_JVM_OPTS="$jvm" \
+    "$SERVER_SCRIPT" start "$ZOOPORT" "$DIR" >>"$LOG" 2>&1 || {
+    echo "zkServer.sh: the server did not start; see $DIR/server.out" >&2
+    return 1
+  }
+  # `test-server.sh` waits only for the plaintext client port; wait for the
+  # Netty TLS listener as well when `SSL_PORT` is configured.
+  if [[ $SSL_PORT != 0 ]]; then
+    local _
+    for _ in $(seq 1 100); do
+      nc -z 127.0.0.1 "$SSL_PORT" 2>/dev/null && break
+      sleep 0.1
+    done
+  fi
+  echo -n " ZooKeeper server started"
 }
 
 # Default JVM flags matching upstream `tests/zkServer.sh`.
@@ -178,44 +178,50 @@ JVM="$JVM -Dznode.container.checkIntervalMs=100"
 # Stop any prior server instance managed in `DIR` before executing the requested command.
 stop_server
 if [[ $1 != stop ]]; then
-    ensure_certs
+  ensure_certs
 fi
 
 case $1 in
-startClean | start)
+  startClean | start)
     if [[ $1 == startClean ]]; then
-        rm -rf "$DIR/data"
+      rm -rf "$DIR/data"
     fi
     start_server "$(base_props)" "$JVM"
     ;;
-startCleanReadOnly)
+  startCleanReadOnly)
     rm -rf "$DIR/data"
     mkdir -p "$DIR/data"
     echo 1 >"$DIR/data/myid"
-    start_server "$(base_props; read_only_props)" "-Dreadonlymode.enabled=true $JVM"
+    start_server "$(
+      base_props
+      read_only_props
+    )" "-Dreadonlymode.enabled=true $JVM"
     wait_4lw isro ro
     ;;
-startRequireSASLAuth)
+  startRequireSASLAuth)
     sasl_prov="org.apache.zookeeper.server.auth.SASLAuthenticationProvider"
     sasl="-Dzookeeper.sessionRequireClientSASLAuth=true"
     sasl="$sasl -Dzookeeper.authProvider.1=$sasl_prov"
     sasl="$sasl -Dzookeeper.fips-mode=false"
     if [[ -n ${2:-} ]]; then
-        # Resolve the JAAS configuration path relative to the caller's working directory.
-        jaas="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
-        sasl="$sasl -Djava.security.auth.login.config=$jaas"
+      # Resolve the JAAS configuration path relative to the caller's working directory.
+      jaas="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+      sasl="$sasl -Djava.security.auth.login.config=$jaas"
     fi
     if [[ -n ${3:-} ]]; then
-        mkdir -p "$DIR/data"
-        echo 1 >"$DIR/data/myid"
-        start_server "$(base_props; read_only_props)" "-Dreadonlymode.enabled=true $sasl $JVM"
-        wait_4lw isro ro
+      mkdir -p "$DIR/data"
+      echo 1 >"$DIR/data/myid"
+      start_server "$(
+        base_props
+        read_only_props
+      )" "-Dreadonlymode.enabled=true $sasl $JVM"
+      wait_4lw isro ro
     else
-        start_server "$(base_props)" "$sasl $JVM"
+      start_server "$(base_props)" "$sasl $JVM"
     fi
     ;;
-stop) ;;
-*)
+  stop) ;;
+  *)
     echo "Unknown command $1" >&2
     exit 2
     ;;

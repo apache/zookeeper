@@ -60,19 +60,46 @@ PORT=23500
 OUT=/tmp/zk-keycorpus
 while [ $# -gt 0 ]; do
   case $1 in
-    --rust) RUST=$2; shift 2 ;;
-    --legacy) LEGACY=$2; shift 2 ;;
-    --flavor) FL=$2; shift 2 ;;
-    --provider) PROVIDER=$2; shift 2 ;;
-    --port) PORT=$2; shift 2 ;;
-    --out) OUT=$2; shift 2 ;;
-    *) echo "run-keycorpus.sh: unknown argument $1" >&2; exit 2 ;;
+    --rust)
+      RUST=$2
+      shift 2
+      ;;
+    --legacy)
+      LEGACY=$2
+      shift 2
+      ;;
+    --flavor)
+      FL=$2
+      shift 2
+      ;;
+    --provider)
+      PROVIDER=$2
+      shift 2
+      ;;
+    --port)
+      PORT=$2
+      shift 2
+      ;;
+    --out)
+      OUT=$2
+      shift 2
+      ;;
+    *)
+      echo "run-keycorpus.sh: unknown argument $1" >&2
+      exit 2
+      ;;
   esac
 done
-[ -n "$RUST" ] || { echo "run-keycorpus.sh: --rust is required" >&2; exit 2; }
+[ -n "$RUST" ] || {
+  echo "run-keycorpus.sh: --rust is required" >&2
+  exit 2
+}
 case $PROVIDER in
   ring | aws-lc-rs) ;;
-  *) echo "run-keycorpus.sh: bad provider $PROVIDER" >&2; exit 2 ;;
+  *)
+    echo "run-keycorpus.sh: bad provider $PROVIDER" >&2
+    exit 2
+    ;;
 esac
 for d in "$RUST" "$LEGACY"; do
   [ -f "$d/libzookeeper_$FL.2.dylib" ] || {
@@ -84,7 +111,7 @@ RUST=$(cd "$RUST" && pwd -P)
 LEGACY=$(cd "$LEGACY" && pwd -P)
 if [ -n "${ZK_TEST_TLS_FIXTURES:-}" ]; then
   FIX=$ZK_TEST_TLS_FIXTURES
-elif command -v cargo > /dev/null 2>&1; then
+elif command -v cargo >/dev/null 2>&1; then
   FIX=$(cd "$RDIR" && ZK_TEST_OPENSSL=${ZK_TEST_OPENSSL:-$OPENSSL} \
     cargo run -q --locked --offline -p zk-testkit --bin zk-fixtures -- tls) || {
     echo "run-keycorpus.sh: zk-fixtures did not make the TLS fixtures (see above)" >&2
@@ -125,7 +152,7 @@ cert() {
   local name=$1 key=$2 ipem=${3:-$FIX/ca.pem} ikey=${4:-$FIX/ca.key} md=${5:-sha256}
   local ext=${6:-"basicConstraints=critical,CA:FALSE"}
   "$OPENSSL" req -new -key "$key" -subj "/CN=keycorpus $name" -out "$X/$name.csr" 2>/dev/null
-  printf '%s\n' "$ext" > "$X/$name.ext"
+  printf '%s\n' "$ext" >"$X/$name.ext"
   # shellcheck disable=SC2086
   "$OPENSSL" x509 -req -in "$X/$name.csr" -CA "$ipem" -CAkey "$ikey" -set_serial 7 \
     -"$md" $VALID -extfile "$X/$name.ext" -out "$X/$name.pem" 2>/dev/null
@@ -141,7 +168,7 @@ cert int1024 "$X/int1024.key" "$FIX/ca.pem" "$FIX/ca.key" sha256 \
   "basicConstraints=critical,CA:TRUE
 keyUsage=critical,keyCertSign"
 cert sha1leaf "$FIX/client.key" "$X/int1024.pem" "$X/int1024.key" sha1
-cat "$X/sha1leaf.pem" "$X/int1024.pem" > "$X/sha1-chain.pem"
+cat "$X/sha1leaf.pem" "$X/int1024.pem" >"$X/sha1-chain.pem"
 
 # PBES1 (PBE-MD5-DES), requiring the OpenSSL 3 legacy provider.
 "$OPENSSL" pkcs8 -topk8 -in "$FIX/client.key" -v1 PBE-MD5-DES -provider legacy \
@@ -157,7 +184,10 @@ LONG=$(awk 'BEGIN { for (i = 0; i < 1500; i++) printf "%c", 97 + i % 26 }')
 HEX=()
 while IFS= read -r h; do HEX+=("$h"); done < <("$OPENSSL" asn1parse -in "$FIX/keys/p8-scrypt.pem" |
   sed -n 's/.*\[HEX DUMP\]://p')
-[ "${#HEX[@]}" = 3 ] || { echo "run-keycorpus.sh: p8-scrypt.pem has an odd layout" >&2; exit 2; }
+[ "${#HEX[@]}" = 3 ] || {
+  echo "run-keycorpus.sh: p8-scrypt.pem has an odd layout" >&2
+  exit 2
+}
 # scrypt NAME N R P [KEYLENGTH]
 scrypt() {
   {
@@ -170,13 +200,13 @@ scrypt() {
       "${HEX[0]}" "$2" "$3" "$4"
     [ -z "${5:-}" ] || printf 'len=INTEGER:%s\n' "$5"
     printf '[enc]\noid=OID:aes-256-cbc\niv=FORMAT:HEX,OCTETSTRING:%s\n' "${HEX[1]}"
-  } > "$X/$1.cnf"
+  } >"$X/$1.cnf"
   "$OPENSSL" asn1parse -genconf "$X/$1.cnf" -out "$X/$1.der" -noout
   {
     echo "-----BEGIN ENCRYPTED PRIVATE KEY-----"
     "$OPENSSL" base64 -in "$X/$1.der"
     echo "-----END ENCRYPTED PRIVATE KEY-----"
-  } > "$X/$1.pem"
+  } >"$X/$1.pem"
 }
 scrypt scrypt-same 1024 8 1
 scrypt scrypt-n 65536 8 1
@@ -184,23 +214,26 @@ scrypt scrypt-pr 1024 1 1073741824
 scrypt scrypt-keylen 1024 8 1 16
 
 # Malformed PEM inputs: invalid base64, missing footer, and empty/non-PEM files.
-sed '3s/^..../!!!!/' "$FIX/client.key" > "$X/bad-base64.key"
-sed '$d' "$FIX/client.key" > "$X/no-end.key"
-: > "$X/empty.key"
-sed '3s/^..../!!!!/' "$FIX/client.pem" > "$X/bad-base64.pem"
-printf 'not a PEM file\n' > "$X/garbage.pem"
+sed '3s/^..../!!!!/' "$FIX/client.key" >"$X/bad-base64.key"
+sed '$d' "$FIX/client.key" >"$X/no-end.key"
+: >"$X/empty.key"
+sed '3s/^..../!!!!/' "$FIX/client.pem" >"$X/bad-base64.pem"
+printf 'not a PEM file\n' >"$X/garbage.pem"
 
 # ---------------------------------------------------------------------
 # Test execution across cases.tsv.
 # ---------------------------------------------------------------------
 # run LIBDIR CERTSTRING: executes keystep against LIBDIR and prints the STEP line.
 run() {
-  DYLD_LIBRARY_PATH=$1 "$OUT/keystep-$FL" "$PORT" "$2" > "$OUT/step.out" 2>&1 || true
+  DYLD_LIBRARY_PATH=$1 "$OUT/keystep-$FL" "$PORT" "$2" >"$OUT/step.out" 2>&1 || true
   local lib
   lib=$(sed -n 's/^LIB //p' "$OUT/step.out")
   case $lib in
     "$1"/*) ;;
-    *) echo "BADLIB ${lib:-none}"; return ;;
+    *)
+      echo "BADLIB ${lib:-none}"
+      return
+      ;;
   esac
   sed -n 's/^STEP //p' "$OUT/step.out"
 }
@@ -238,6 +271,6 @@ while IFS=$'\t' read -r name cs want_l want_ring want_aws tag rule; do
     printf '    legacy: %s\n    rust:   %s\n    want:   legacy=%s rust=%s (%s)\n' \
       "$got_l" "$got_r" "$want_l" "$want_r" "$rule"
   fi
-done < "$HERE/cases.tsv"
+done <"$HERE/cases.tsv"
 echo "run-keycorpus.sh: $FL $PROVIDER: $n cases, $([ "$fail" = 0 ] && echo pass || echo FAIL)"
 exit "$fail"

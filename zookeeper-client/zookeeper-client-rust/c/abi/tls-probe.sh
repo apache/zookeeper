@@ -46,12 +46,18 @@ for arg in "$@"; do
     --without-openssl) with_openssl=no ;;
     --with-rust-tls=*) with_rust_tls=${arg#--with-rust-tls=} ;;
     --with-rust-tls-default-paths=*) default_paths=${arg#--with-rust-tls-default-paths=} ;;
-    *) echo "tls-probe.sh: unknown option $arg" >&2; exit 2 ;;
+    *)
+      echo "tls-probe.sh: unknown option $arg" >&2
+      exit 2
+      ;;
   esac
 done
 case "$with_rust_tls" in
-  yes|no) ;;
-  *) echo "tls-probe.sh: --with-rust-tls=$with_rust_tls: give yes or no" >&2; exit 2 ;;
+  yes | no) ;;
+  *)
+    echo "tls-probe.sh: --with-rust-tls=$with_rust_tls: give yes or no" >&2
+    exit 2
+    ;;
 esac
 if [ "$with_rust_tls" = yes ] && [ "$with_openssl" = no ]; then
   echo "tls-probe.sh: --with-rust-tls=yes contradicts --with-openssl=no: give only one of them" >&2
@@ -74,7 +80,7 @@ int main(void) { return SSL_CTX_new(0) != 0; }
 PROBE
   # shellcheck disable=SC2086
   if ${CC:-cc} ${CPPFLAGS:-} ${CFLAGS:-} $dir_flags ${LDFLAGS:-} -o "$tmp/probe" "$tmp/probe.c" \
-      -lssl >/dev/null 2>&1; then
+    -lssl >/dev/null 2>&1; then
     have_openssl=yes
   fi
 fi
@@ -92,7 +98,7 @@ cert_dir=
 case "$default_paths" in
   auto)
     case "$tls:$(uname -s)" in
-      no:*|*:MINGW*|*:MSYS*|*:CYGWIN*|*:Windows*) ;;
+      no:* | *:MINGW* | *:MSYS* | *:CYGWIN* | *:Windows*) ;;
       *)
         ossl_bin=
         case "$with_openssl" in
@@ -106,8 +112,11 @@ case "$default_paths" in
         fi
         if [ -z "$ossl_dir" ]; then
           for d in /usr/lib/ssl /etc/pki/tls /etc/ssl /usr/local/ssl \
-              /usr/local/etc/openssl@3 /opt/homebrew/etc/openssl@3; do
-            if [ -d "$d" ]; then ossl_dir=$d; break; fi
+            /usr/local/etc/openssl@3 /opt/homebrew/etc/openssl@3; do
+            if [ -d "$d" ]; then
+              ossl_dir=$d
+              break
+            fi
           done
         fi
         if [ -n "$ossl_dir" ]; then
@@ -126,9 +135,11 @@ case "$default_paths" in
     cert_dir=${default_paths#*:}
     for p in "$cert_file" "$cert_dir"; do
       case "$p" in
-        ""|/*) ;;
-        *) echo "tls-probe.sh: --with-rust-tls-default-paths=$default_paths: give absolute paths (FILE or DIR can be empty)" >&2
-           exit 2 ;;
+        "" | /*) ;;
+        *)
+          echo "tls-probe.sh: --with-rust-tls-default-paths=$default_paths: give absolute paths (FILE or DIR can be empty)" >&2
+          exit 2
+          ;;
       esac
     done
     ;;

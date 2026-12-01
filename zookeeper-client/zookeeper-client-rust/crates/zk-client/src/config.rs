@@ -162,7 +162,7 @@ impl EnsembleConfig {
 /// # Errors
 ///
 /// Returns [`Error::MarshallingError`] if the payload byte slice cannot be decoded as valid UTF-8.
-/// Unparseable lines or malformed directives are silently ignored to preserve forward
+/// Unparsable lines or malformed directives are silently ignored to preserve forward
 /// compatibility.
 pub(crate) fn parse_config(data: &[u8]) -> Result<EnsembleConfig, Error> {
     let raw = std::str::from_utf8(data).map_err(|_| Error::MarshallingError)?;

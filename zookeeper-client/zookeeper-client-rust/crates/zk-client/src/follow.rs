@@ -228,7 +228,7 @@ fn stop(shared: &Shared) {
 /// Dispatches the completion of an asynchronous configuration read.
 ///
 /// Decodes the returned configuration payload and propagates novel client endpoints to the
-/// connection driver. Transient transport errors schedule immediate rereads, unparseable
+/// connection driver. Transient transport errors schedule immediate rereads, unparsable
 /// configuration payloads leave the watch armed awaiting future updates, and protocol errors
 /// terminate the follower. A server `ThrottledOp` reply also schedules an immediate reread.
 /// Emits a diagnostic warning when a derived client connection string cannot be parsed into a

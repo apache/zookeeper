@@ -89,7 +89,7 @@ sign() {
   [ $# -gt 0 ] || set -- $VALID
   "$OPENSSL" req -new -key "$skey" -subj "/CN=$cn" -out "$name.csr"
   printf '%s\n' "basicConstraints=critical,CA:FALSE" \
-    "keyUsage=${KU:-critical,digitalSignature}" "extendedKeyUsage=$eku" "$san" > "$name.ext"
+    "keyUsage=${KU:-critical,digitalSignature}" "extendedKeyUsage=$eku" "$san" >"$name.ext"
   "$OPENSSL" x509 -req -in "$name.csr" -CA "$issuer.pem" -CAkey "$issuer.key" \
     -CAcreateserial -sha256 "$@" -extfile "$name.ext" -out "$name.pem" 2>/dev/null
   rm -f "$name.csr" "$name.ext"
@@ -126,10 +126,10 @@ ku() {
 
 crl() {
   tmp=$(mktemp -d)
-  : > "$tmp/index.txt"
-  echo 01 > "$tmp/crlnumber"
+  : >"$tmp/index.txt"
+  echo 01 >"$tmp/crlnumber"
   printf '%s\n' "[ca]" "default_ca = d" "[d]" "database = $tmp/index.txt" \
-    "crlnumber = $tmp/crlnumber" "default_md = sha256" > "$tmp/ca.cnf"
+    "crlnumber = $tmp/crlnumber" "default_md = sha256" >"$tmp/ca.cnf"
   "$OPENSSL" ca -batch -config "$tmp/ca.cnf" -gencrl -keyfile ca.key -cert ca.pem \
     -crl_lastupdate 20240101000000Z -crl_nextupdate 21240101000000Z \
     -out crl.pem 2>/dev/null
@@ -198,7 +198,7 @@ keys() {
     -sha256 $VALID -force_pubkey compressed.pub -out compressed.pem 2>/dev/null
   rm -f compressed.pub compressed.csr
   # A v1 leaf for the client key. A config without extensions keeps v1.
-  printf '%s\n' "[req]" "distinguished_name = dn" "[dn]" > v1.cnf
+  printf '%s\n' "[req]" "distinguished_name = dn" "[dn]" >v1.cnf
   # shellcheck disable=SC2086
   "$OPENSSL" req -config v1.cnf -x509v1 -new -key ../client.key -CA ca.pem -CAkey ca.key \
     -subj "/CN=zk-driver v1 client" $VALID -out v1.pem 2>/dev/null
@@ -207,10 +207,10 @@ keys() {
   # Chain files.
   "$OPENSSL" x509 -in ../client.pem -trustout -addtrust clientAuth -out trusted.pem
   "$OPENSSL" x509 -in ../ca.pem -trustout -addtrust serverAuth -out trusted-ca.pem
-  cat ../client.pem ../ca.pem > chain.pem
-  cat ../client.pem trusted-ca.pem > chain-trusted-later.pem
-  cat trusted.pem ../ca.pem > trusted-chain.pem
-  cat ../client.pem ../client.key > cert-then-key.pem
+  cat ../client.pem ../ca.pem >chain.pem
+  cat ../client.pem trusted-ca.pem >chain-trusted-later.pem
+  cat trusted.pem ../ca.pem >trusted-chain.pem
+  cat ../client.pem ../client.key >cert-then-key.pem
 
   # Unencrypted key forms.
   "$OPENSSL" ec -in ../client.key -out client-sec1.pem 2>/dev/null
@@ -249,10 +249,18 @@ keys() {
 }
 
 case $SECTION in
-  all) base; crl; ku; keys ;;
+  all)
+    base
+    crl
+    ku
+    keys
+    ;;
   base) base ;;
   crl) crl ;;
   ku) ku ;;
   keys) keys ;;
-  *) echo "unknown section: $SECTION" >&2; exit 2 ;;
+  *)
+    echo "unknown section: $SECTION" >&2
+    exit 2
+    ;;
 esac

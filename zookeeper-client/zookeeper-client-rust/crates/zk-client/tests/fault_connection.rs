@@ -227,7 +227,7 @@ async fn a_wrong_xid_tears_down_with_xid_mismatch() {
     within(c.close()).await.unwrap();
 }
 
-/// Asserts protocol decoder validation. Unparseable frames trigger immediate link termination
+/// Asserts protocol decoder validation. Unparsable frames trigger immediate link termination
 /// with `DisconnectCause::MalformedFrame`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_frame_tears_down_with_malformed_frame() {

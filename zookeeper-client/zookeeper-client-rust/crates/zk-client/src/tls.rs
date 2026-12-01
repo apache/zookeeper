@@ -684,7 +684,7 @@ impl DefaultLocations {
     /// Ingests certificates from standard locations into the target trust set, returning the
     /// number of certificates successfully added.
     ///
-    /// Missing, empty, or unparseable paths are skipped gracefully without failing configuration.
+    /// Missing, empty, or unparsable paths are skipped gracefully without failing configuration.
     fn add_to(&self, trust: &mut TrustSet) -> usize {
         let before = trust.certs().len();
         if let Some(file) = &self.file {

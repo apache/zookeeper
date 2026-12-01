@@ -2394,9 +2394,9 @@ mod tests {
             JVec::Items(Vec::new()),
             JVec::Items(vec![entry]),
         ];
-        let datas: [Option<&[u8]>; 3] = [None, Some(b""), Some(b"xyz")];
+        let payloads: [Option<&[u8]>; 3] = [None, Some(b""), Some(b"xyz")];
         let paths = [JString::Null, JString::from("/app/a")];
-        for (data, path) in datas
+        for (data, path) in payloads
             .into_iter()
             .flat_map(|d| paths.iter().map(move |p| (d, p)))
         {

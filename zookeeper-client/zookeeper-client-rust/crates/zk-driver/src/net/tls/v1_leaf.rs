@@ -835,7 +835,7 @@ fn check_cn(subject: &[Attribute<'_>], nc: &NameConstraints<'_>) -> bool {
 /// Extracts a DNS host identifier from a `commonName` attribute (`cn2dnsid`).
 ///
 /// Returns an empty identifier for CNs that do not resemble valid hostnames with two or more
-/// labels; returns `None` for unparseable strings or embedded NUL bytes.
+/// labels; returns `None` for unparsable strings or embedded NUL bytes.
 fn cn_to_dns_id(tag: u8, content: &[u8]) -> Option<Vec<u8>> {
     let mut utf8 = string_to_utf8(tag, content)?;
     while utf8.last() == Some(&0) {
@@ -1553,14 +1553,14 @@ mod tests {
     fn canonical_name_sorts_multi_valued_rdns_and_keeps_rdn_order() {
         let o = atv(&[0x55, 0x04, 0x0a], TAG_UTF8_STRING, b"Org");
         let c = atv(OID_COMMON_NAME, TAG_UTF8_STRING, b"Name");
-        let ab = canonical_name(&name(&[&[o.clone(), c.clone()]])).unwrap();
-        let ba = canonical_name(&name(&[&[c.clone(), o.clone()]])).unwrap();
-        assert_eq!(ab, ba);
+        let forward = canonical_name(&name(&[&[o.clone(), c.clone()]])).unwrap();
+        let reversed = canonical_name(&name(&[&[c.clone(), o.clone()]])).unwrap();
+        assert_eq!(forward, reversed);
         let split =
             canonical_name(&name(&[std::slice::from_ref(&o), std::slice::from_ref(&c)])).unwrap();
         let swapped = canonical_name(&name(&[&[c], &[o]])).unwrap();
         assert_ne!(split, swapped);
-        assert_ne!(split, ab);
+        assert_ne!(split, forward);
     }
 
     #[test]

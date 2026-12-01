@@ -83,7 +83,7 @@ cc_probe() {
   # Allow word splitting across compiler and flag variables.
   # shellcheck disable=SC2086
   if ${CC:-cc} ${CPPFLAGS:-} ${CFLAGS:-} $dir_flags ${LDFLAGS:-} -o "$probe_dir/probe" \
-      "$probe_dir/probe.c" $3 >/dev/null 2>&1; then
+    "$probe_dir/probe.c" $3 >/dev/null 2>&1; then
     rm -rf "$probe_dir"
     return 0
   fi
@@ -173,7 +173,7 @@ prepare_sources() {
   {
     echo "# Generated Cargo source replacement for the Maven build."
     echo "[source.crates-io]"
-    echo "replace-with = \"zk-local\""
+    echo 'replace-with = "zk-local"'
     echo "[source.zk-local]"
     echo "$kind = \"$dir\""
   } >"$src_config"
@@ -190,12 +190,12 @@ prepare_sources() {
 
 prepare() {
   case "${ZKRS_TLS:-no}" in
-    yes|no) ;;
+    yes | no) ;;
     *) fail "rust-tls=${ZKRS_TLS}: give yes or no" ;;
   esac
   provider=${ZKRS_TLS_PROVIDER:-ring}
   case "$provider" in
-    ring|aws-lc-rs|aws-lc-rs-fips) ;;
+    ring | aws-lc-rs | aws-lc-rs-fips) ;;
     *) fail "rust-tls-provider=$provider: give ring, aws-lc-rs or aws-lc-rs-fips" ;;
   esac
 
@@ -229,7 +229,7 @@ prepare() {
   # Probe Cyrus SASL headers and libsasl2 linkage.
   sasl=no
   if [ "${ZKRS_SASL:-yes}" != no ] &&
-      cc_probe '#include <sasl/sasl.h>
+    cc_probe '#include <sasl/sasl.h>
 int main(void) { return sasl_client_init(0); }' "${ZKRS_SASL:-yes}" -lsasl2; then
     sasl=yes
   fi

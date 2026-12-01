@@ -83,11 +83,19 @@ rustflags_source() {
   eval "tset=\${$tenv+set} tval=\${$tenv-}"
   if [ "$tset" = set ]; then
     has_triple=yes
-    case "$tval" in *target-cpu*) has_cpu=yes; src=$tenv ;; esac
+    case "$tval" in *target-cpu*)
+      has_cpu=yes
+      src=$tenv
+      ;;
+    esac
   fi
   if [ "${CARGO_BUILD_RUSTFLAGS+set}" = set ]; then
     has_build=yes
-    case "$CARGO_BUILD_RUSTFLAGS" in *target-cpu*) has_cpu=yes; src=CARGO_BUILD_RUSTFLAGS ;; esac
+    case "$CARGO_BUILD_RUSTFLAGS" in *target-cpu*)
+      has_cpu=yes
+      src=CARGO_BUILD_RUSTFLAGS
+      ;;
+    esac
   fi
   # Cargo reads .cargo/config and .cargo/config.toml in the directory,
   # in each parent directory and in CARGO_HOME.
@@ -177,9 +185,10 @@ case "$task" in
     [ -n "$target" ] || fail "give --target=TRIPLE"
     target_cpu=
     case "$choice" in
-      no|NO|off|OFF)
-        why="the option is $choice" ;;
-      auto|AUTO)
+      no | NO | off | OFF)
+        why="the option is $choice"
+        ;;
+      auto | AUTO)
         tmp=$(mktemp -d "${TMPDIR:-/tmp}/zk-target-cpu.XXXXXX")
         trap 'rm -rf "$tmp"' EXIT
         cat >"$tmp/probe.c" <<'PROBE'
@@ -234,7 +243,10 @@ PROBE
         --cpu=*) cpu=${1#--cpu=} ;;
         --policy=*) policy=${1#--policy=} ;;
         --target=*) target=${1#--target=} ;;
-        --) shift; break ;;
+        --)
+          shift
+          break
+          ;;
         *) fail "unknown option $1" ;;
       esac
       shift
@@ -242,7 +254,7 @@ PROBE
     [ $# -gt 0 ] || fail "give the cargo command after --"
     [ -n "$cpu" ] || exec "$@"
     [ -n "$target" ] || fail "give --target=TRIPLE"
-    case "$policy" in auto|explicit) ;; *) fail "--policy=$policy: give auto or explicit" ;; esac
+    case "$policy" in auto | explicit) ;; *) fail "--policy=$policy: give auto or explicit" ;; esac
     rustflags_source "$(pwd)" "$target"
     if [ "$policy" = auto ] && [ "$has_cpu" = yes ]; then
       echo "$me: $src sets a target CPU, so cargo gets no -C target-cpu=$cpu" >&2
@@ -260,12 +272,14 @@ PROBE
         CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$(printf '\037')}$flag
         export CARGO_ENCODED_RUSTFLAGS
         echo "$me: cargo gets $flag in CARGO_ENCODED_RUSTFLAGS" >&2
-        exec "$@" ;;
+        exec "$@"
+        ;;
       RUSTFLAGS)
         RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }$flag
         export RUSTFLAGS
         echo "$me: cargo gets $flag in RUSTFLAGS" >&2
-        exec "$@" ;;
+        exec "$@"
+        ;;
     esac
     if [ "$key" = target ]; then
       key="target.\"$target\".rustflags"
@@ -277,9 +291,12 @@ PROBE
     shift
     if [ $# -gt 0 ]; then
       case "$1" in
-        +*) tc=$1; shift
-            echo "$me: cargo gets $flag in $key" >&2
-            exec "$cargo" "$tc" --config "$key=[\"$flag\"]" "$@" ;;
+        +*)
+          tc=$1
+          shift
+          echo "$me: cargo gets $flag in $key" >&2
+          exec "$cargo" "$tc" --config "$key=[\"$flag\"]" "$@"
+          ;;
       esac
     fi
     echo "$me: cargo gets $flag in $key" >&2

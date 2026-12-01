@@ -40,27 +40,27 @@ export ZK_TEST_PORT_BASE="${ZK_TEST_PORT_BASE:-23400}"
 export ZK_TEST_REQUIRE_SERVER="${ZK_TEST_REQUIRE_SERVER:-1}"
 REPEAT="${ZK_RECIPES_REPEAT:-1}"
 case "$REPEAT" in
-'' | *[!0-9]* | 0)
+  '' | *[!0-9]* | 0)
     echo "ZK_RECIPES_REPEAT must be a positive number: $REPEAT" >&2
     exit 2
     ;;
 esac
 if [ "$#" -eq 0 ]; then
-    set -- head 3.9.6
+  set -- head 3.9.6
 fi
 
 "$HERE/get-release-server.sh" 3.5.10
 for v in "$@"; do
-    if [ "$v" = head ]; then
-        if [ ! -d "$ROOT/zookeeper-server/target/classes" ] ||
-            [ ! -d "$ROOT/zookeeper-server/target/lib" ]; then
-            echo "no HEAD server in $ROOT;" \
-                "run mvn -DskipTests install -pl zookeeper-server -am" >&2
-            exit 1
-        fi
-    else
-        "$HERE/get-release-server.sh" "$v"
+  if [ "$v" = head ]; then
+    if [ ! -d "$ROOT/zookeeper-server/target/classes" ] ||
+      [ ! -d "$ROOT/zookeeper-server/target/lib" ]; then
+      echo "no HEAD server in $ROOT;" \
+        "run mvn -DskipTests install -pl zookeeper-server -am" >&2
+      exit 1
     fi
+  else
+    "$HERE/get-release-server.sh" "$v"
+  fi
 done
 
 TESTS=(--test real_infra --test lock_real --test latch_real --test tree_cache_real)
@@ -68,27 +68,27 @@ FAILED=()
 # Allow word splitting across optional Cargo arguments.
 # shellcheck disable=SC2086
 for v in "$@"; do
-    for run in $(seq 1 "$REPEAT"); do
-        echo "== zk-recipes real-server tests against $v," \
-            "run $run of $REPEAT (ports $ZK_TEST_PORT_BASE+)"
-        if [ "$v" = head ]; then
-            if ! (cd "$WORKSPACE" && env -u ZK_TEST_SERVER_VERSION -u ZK_TEST_SERVER_HOME \
-                cargo test --locked -p apache-zookeeper-recipes ${ZK_RECIPES_CARGO_ARGS:-} \
-                "${TESTS[@]}" -- --ignored); then
-                FAILED+=("$v#$run")
-            fi
-        else
-            if ! (cd "$WORKSPACE" && env -u ZK_TEST_SERVER_HOME ZK_TEST_SERVER_VERSION="$v" \
-                cargo test --locked -p apache-zookeeper-recipes ${ZK_RECIPES_CARGO_ARGS:-} \
-                "${TESTS[@]}" -- --ignored); then
-                FAILED+=("$v#$run")
-            fi
-        fi
-    done
+  for run in $(seq 1 "$REPEAT"); do
+    echo "== zk-recipes real-server tests against $v," \
+      "run $run of $REPEAT (ports $ZK_TEST_PORT_BASE+)"
+    if [ "$v" = head ]; then
+      if ! (cd "$WORKSPACE" && env -u ZK_TEST_SERVER_VERSION -u ZK_TEST_SERVER_HOME \
+        cargo test --locked -p apache-zookeeper-recipes ${ZK_RECIPES_CARGO_ARGS:-} \
+        "${TESTS[@]}" -- --ignored); then
+        FAILED+=("$v#$run")
+      fi
+    else
+      if ! (cd "$WORKSPACE" && env -u ZK_TEST_SERVER_HOME ZK_TEST_SERVER_VERSION="$v" \
+        cargo test --locked -p apache-zookeeper-recipes ${ZK_RECIPES_CARGO_ARGS:-} \
+        "${TESTS[@]}" -- --ignored); then
+        FAILED+=("$v#$run")
+      fi
+    fi
+  done
 done
 
 if [ "${#FAILED[@]}" -ne 0 ]; then
-    echo "== zk-recipes real-server tests failed against: ${FAILED[*]}" >&2
-    exit 1
+  echo "== zk-recipes real-server tests failed against: ${FAILED[*]}" >&2
+  exit 1
 fi
 echo "== zk-recipes real-server tests passed against: $* ($REPEAT runs each)"
