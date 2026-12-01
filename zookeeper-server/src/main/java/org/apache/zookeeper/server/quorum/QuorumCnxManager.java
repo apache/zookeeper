@@ -372,13 +372,14 @@ public class QuorumCnxManager {
         Socket sock = null;
         try {
             LOG.debug("Opening channel to server {}", sid);
-            if (self.isSslQuorum()) {
-                sock = self.getX509Util().createSSLSocket();
-            } else {
-                sock = SOCKET_FACTORY.get();
-            }
+            InetSocketAddress addr = electionAddr.getReachableOrOne();
+            sock = SOCKET_FACTORY.get();
             setSockOpts(sock);
-            sock.connect(electionAddr.getReachableOrOne(), cnxTO);
+            sock.connect(addr, cnxTO);
+            if (self.isSslQuorum()) {
+                // layer TLS over the connected socket, so that the JSSE provider knows the peer host
+                sock = self.getX509Util().createSSLSocket(sock, addr.getHostString(), addr.getPort());
+            }
             if (sock instanceof SSLSocket) {
                 SSLSocket sslSock = (SSLSocket) sock;
                 sslSock.startHandshake();
