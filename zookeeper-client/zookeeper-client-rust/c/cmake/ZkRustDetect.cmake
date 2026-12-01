@@ -15,7 +15,7 @@
 # limitations under the License.
 
 # Build environment and prerequisite detection for the Rust client core.
-# Validates platform support, minimum toolchain versions, workspace consistency,
+# Validates platform support, minimum toolchain versions, workspace presence,
 # and offline dependency source configurations, mirroring ZK_RUST_CHECK in m4/zk_rust.m4.
 
 # Encodes toolchain semantic version strings as numeric values (MAJOR * 1000 + MINOR).
@@ -29,25 +29,6 @@ function(zk_rust_tool_version tool out)
     endif()
   endif()
   set(${out} ${v} PARENT_SCOPE)
-endfunction()
-
-# Extracts the package version string from a workspace Cargo.toml manifest.
-function(zk_rust_workspace_version toml out)
-  set(found "")
-  set(in_table OFF)
-  file(STRINGS "${toml}" lines)
-  foreach(line IN LISTS lines)
-    if(line MATCHES "^\\[")
-      if(line MATCHES "^\\[workspace\\.package\\]")
-        set(in_table ON)
-      else()
-        set(in_table OFF)
-      endif()
-    elseif(in_table AND NOT found AND line MATCHES "^version *= *\"([^\"]*)\"")
-      set(found "${CMAKE_MATCH_1}")
-    endif()
-  endforeach()
-  set(${out} "${found}" PARENT_SCOPE)
 endfunction()
 
 # Evaluates whether the host environment satisfies prerequisites to build the Rust core.
@@ -72,17 +53,6 @@ function(zk_rust_check ok why)
   get_filename_component(ws "${ws}" ABSOLUTE)
   if(NOT EXISTS "${ws}/Cargo.toml")
     set(${why} "no Rust workspace at ${ws} (give -DZKRS_WORKSPACE=DIR)" PARENT_SCOPE)
-    return()
-  endif()
-
-  # Verify workspace package version matches ZOO_VERSION defined in zookeeper_version.h.
-  zk_rust_workspace_version("${ws}/Cargo.toml" ws_version)
-  file(STRINGS "${ZKC_DIR}/include/zookeeper_version.h" zoo_line
-       REGEX "^#define ZOO_VERSION \"")
-  string(REGEX REPLACE "^#define ZOO_VERSION \"([^\"]*)\".*" "\\1" zoo_version "${zoo_line}")
-  if(NOT ws_version STREQUAL zoo_version)
-    set(${why} "the Rust workspace version ${ws_version} is not ZOO_VERSION ${zoo_version}"
-        PARENT_SCOPE)
     return()
   endif()
 

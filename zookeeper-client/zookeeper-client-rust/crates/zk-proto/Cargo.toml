@@ -17,7 +17,6 @@
 [package]
 name = "zk-proto"
 description = "Deterministic ZooKeeper client protocol state machine."
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

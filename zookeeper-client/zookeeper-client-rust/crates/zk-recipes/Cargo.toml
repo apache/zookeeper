@@ -17,7 +17,6 @@
 [package]
 name = "apache-zookeeper-recipes"
 description = "Coordination recipes for Apache ZooKeeper."
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

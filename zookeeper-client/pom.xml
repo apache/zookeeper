@@ -31,18 +31,16 @@
   <name>Apache ZooKeeper - Client</name>
   <description>ZooKeeper client</description>
 
+  <modules>
+    <!-- the Rust client module does no work unless its rust profile is active (-Prust) -->
+    <module>zookeeper-client-rust</module>
+  </modules>
+
   <profiles>
     <profile>
       <id>full-build</id>
       <modules>
         <module>zookeeper-client-c</module>
-      </modules>
-    </profile>
-    <profile>
-      <!-- -Prust builds the optional Rust client module -->
-      <id>rust</id>
-      <modules>
-        <module>zookeeper-client-rust</module>
       </modules>
     </profile>
   </profiles>

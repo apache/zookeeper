@@ -23,7 +23,6 @@
 #
 # Invoked by `exec-maven-plugin` from `pom.xml` with Maven properties exported
 # in the environment:
-#   ZKRS_CLIENT          `rust-client` (`no` or `yes`)
 #   ZKRS_TLS             `rust-tls` (`no` or `yes`)
 #   ZKRS_TLS_PROVIDER    `rust-tls-provider` (`ring`, `aws-lc-rs`, or `aws-lc-rs-fips`)
 #   ZKRS_TARGET_CPU      `rust-target-cpu` (`auto`, `no`, or a CPU name)
@@ -31,7 +30,7 @@
 #   ZKRS_SYSTEM_CRATES   `rust-system-crates` (system crate directory path, or empty)
 #   ZKRS_OPENSSL         `c-client-openssl` (`yes`, `no`, or prefix `DIR`)
 #   ZKRS_SASL            `c-client-sasl` (`yes`, `no`, or prefix `DIR`)
-#   ZKRS_VERSION         root Maven project version
+#   ZKRS_VERSION         root Maven project version (given to cargo as ZOOKEEPER_VERSION)
 #   ZKRS_BUILD_DIR       module build output directory
 #   ZKRS_SKIP_TESTS      `skipTests` (`true` skips test execution)
 #   ZKRS_TEST_MODE       test execution mode (`plain`, `coverage`, or `asan`)
@@ -46,7 +45,7 @@
 # `prepare` resolves the toolchain, feature and crate-source configuration one
 # time. It writes the result to `$ZKRS_BUILD_DIR/rust-build.env`. The later
 # tasks read this state, so they use the same feature flags and crate sources.
-# When `rust-client=no`, all tasks exit 0 immediately.
+# The POM skips all tasks unless its `rust` profile is active.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -55,7 +54,12 @@ task=${1:-}
 build_dir=${ZKRS_BUILD_DIR:-$ws/target}
 state=$build_dir/rust-build.env
 src_config=$build_dir/cargo-sources.toml
-zoo_version_h=$ws/../zookeeper-client-c/include/zookeeper_version.h
+# Cargo gets the project version in ZOOKEEPER_VERSION. All tasks export the
+# same value, so a change of task does not rebuild a crate.
+if [ -n "${ZKRS_VERSION:-}" ]; then
+  ZOOKEEPER_VERSION=$ZKRS_VERSION
+  export ZOOKEEPER_VERSION
+fi
 
 fail() {
   echo "zookeeper-client-rust: $*" >&2
@@ -146,8 +150,7 @@ load_state() {
   fi
   ZK_TLS_DEFAULT_CERT_FILE=$cert_file
   ZK_TLS_DEFAULT_CERT_DIR=$cert_dir
-  ZK_VERSION_H=$zoo_version_h
-  export ZK_TLS_DEFAULT_CERT_FILE ZK_TLS_DEFAULT_CERT_DIR ZK_VERSION_H
+  export ZK_TLS_DEFAULT_CERT_FILE ZK_TLS_DEFAULT_CERT_DIR
 }
 
 # Configures local crate source replacement (`[source.crates-io]`) in
@@ -207,15 +210,6 @@ prepare() {
       fail "$tool $("$tool" --version 2>/dev/null) is too old: the Rust client needs 1.85 or later"
     fi
   done
-
-  # Verify that Cargo.toml matches the root POM version (stripped of -SNAPSHOT).
-  want=${ZKRS_VERSION:-}
-  want=${want%-SNAPSHOT}
-  have=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$ws/Cargo.toml")
-  if [ "$have" != "$want" ]; then
-    fail "the Cargo.toml workspace version $have is not the project version $want:" \
-      "run 'mvn -N antrun:run@replace-rustclient-files-during-release' from the top level directory"
-  fi
 
   # Probe TLS support and default certificate paths to align with C client configure.
   probe_out=$(sh "$ws/c/abi/tls-probe.sh" "--with-openssl=${ZKRS_OPENSSL:-yes}" \

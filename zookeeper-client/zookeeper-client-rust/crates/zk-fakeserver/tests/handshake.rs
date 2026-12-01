@@ -181,7 +181,17 @@ fn read_only_server() {
 fn four_letter_words() {
     let server = FakeServer::start().unwrap();
     assert_eq!(four_letter(&server, "ruok"), "imok");
-    assert!(four_letter(&server, "srvr").contains("Mode: standalone"));
+    let srvr = four_letter(&server, "srvr");
+    assert!(srvr.contains("Mode: standalone"));
+    // The test and the server get the same build environment, so both see the same version.
+    let version = match option_env!("ZOOKEEPER_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => "unknown",
+    };
+    assert!(
+        srvr.starts_with(&format!("Zookeeper version: {version}-fake\n")),
+        "{srvr}"
+    );
     assert_eq!(
         four_letter(&server, "dump"),
         "dump is not executed because it is not in the whitelist.\n"

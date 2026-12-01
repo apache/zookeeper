@@ -49,6 +49,12 @@ mod sasl;
 const POLL: Duration = Duration::from_millis(2);
 /// Socket write timeout for outbound frame transmission.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// ZooKeeper version in the `srvr` reply. The Maven build supplies it in `ZOOKEEPER_VERSION` at
+/// compile time. A build without a value reports `unknown`.
+const ZK_VERSION: &str = match option_env!("ZOOKEEPER_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => "unknown",
+};
 
 /// Recognized ZooKeeper four-letter administrative command words.
 const FOUR_LETTER: [&[u8; 4]; 18] = [
@@ -768,7 +774,7 @@ impl Conn {
                     "Zookeeper version: {}-fake\nLatency min/avg/max: 0/0.0/0\n\
                      Received: {}\nSent: {}\nConnections: {conns}\nOutstanding: 0\n\
                      Zxid: 0x{:x}\nMode: {}\nNode count: {}\n",
-                    env!("CARGO_PKG_VERSION"),
+                    ZK_VERSION,
                     st.transcript.len(),
                     st.transcript.len(),
                     st.model.zxid(),

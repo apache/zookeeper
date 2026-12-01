@@ -188,7 +188,7 @@
   <profiles>
     <profile>
       <!--
-        -Prust also adds the optional Rust client module. The default build
+        -Prust also builds the optional Rust client module. The default build
         does not write into the Rust tree and does not check the Rust fixtures.
       -->
       <id>rust</id>

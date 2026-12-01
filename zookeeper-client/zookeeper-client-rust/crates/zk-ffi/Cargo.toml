@@ -17,7 +17,6 @@
 [package]
 name = "zk-ffi"
 description = "C ABI bridge for the libzookeeper_mt and libzookeeper_st drop-in libraries."
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

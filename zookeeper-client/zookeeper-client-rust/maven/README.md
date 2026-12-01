@@ -19,24 +19,26 @@ limitations under the License.
 # Maven Integration for the Rust Client
 
 The optional `zookeeper-client-rust` Maven module integrates the Cargo workspace
-into the Apache ZooKeeper Maven reactor. Standard Maven builds exclude this
-module by default and do not require a Rust toolchain.
+into the Apache ZooKeeper Maven reactor. The module is always in the reactor.
+Without `-Prust`, it runs no work and needs no Rust toolchain.
 
 Execution is delegated to `rust-module.sh` via `exec-maven-plugin`, which
 propagates Maven properties through environment variables.
 
 ## Build Properties and Activation
 
-The `full-build` profile builds the native clients. The `rust` profile
-of `zookeeper-client` adds this module, so `-Prust` also builds the
-optional Rust client. The `rust` profile of `zookeeper-jute` generates
+The `full-build` profile builds the native clients. The property
+`skipRust` is `true` by default and skips all executions of this module,
+also the executions of its other profiles. The `rust` profile of this
+module sets `skipRust` to `false`, so `-Prust` also builds the optional
+Rust client. Do not use `-DskipRust=false` in place of `-Prust`. The Rust
+build needs the `rust` profile of `zookeeper-jute` and the dependencies of
+the `rust` profile of this module. The `rust` profile of `zookeeper-jute` generates
 the Rust Jute records into `crates/zk-jute/src/generated/`. It also
 runs the `RustGeneratorTest` checks of the generated code and of the
 fixtures in `crates/zk-jute/tests/fixtures`. Without `-Prust`,
 `zookeeper-jute` does not write into the Rust tree and does not check
-the Rust fixtures. When the module is in the
-reactor, it builds the Rust client. These properties configure the
-build.
+the Rust fixtures. These properties configure the build.
 
 | Property | Default | Description |
 |---|---|---|
@@ -60,19 +62,21 @@ this module (rejecting values other than `yes` or `no`).
 | Phase | Execution ID | Action |
 |---|---|---|
 | `validate` | `rust-dropin-value` | Validates `rust-dropin` via `maven-enforcer-plugin`. |
-| `process-sources` | `rust-prepare` | Checks MSRV/versions, probes TLS/SASL, runs `cargo fetch`. |
+| `process-sources` | `rust-prepare` | Checks the MSRV, probes TLS/SASL, runs `cargo fetch`. |
 | `compile` | `rust-build` | Builds `zk-ffi` (`capi` profile) and workspace crates (`--release`). |
 | `test` | `rust-test` | Runs unit and integration tests for workspace and FFI crates. |
 | `integration-test` | `rust-curator-interop` | Runs the Curator interop suite. |
 | `verify` | `rust-lint` | Runs `cargo fmt --check` and `cargo clippy`. |
 
-`rust-prepare` verifies options, the minimum supported Rust version ($\ge 1.85$),
-and `Cargo.toml` version alignment, then persists resolved feature flags,
+`rust-prepare` verifies options and the minimum supported Rust version ($\ge 1.85$),
+then persists resolved feature flags,
 the Rust target CPU and probe outcomes to `target/rust-build.env` (and any local crate source replacement
 to `target/cargo-sources.toml`), ensuring consistent configuration across
 subsequent lifecycle phases.
 
 ## Build Profiles
+
+These profiles take effect only together with `-Prust`.
 
 | Profile | Activation | Action |
 |---|---|---|
@@ -119,14 +123,26 @@ mvn -Prust -Prust-integration -DskipCargoTest \
   -pl zookeeper-client/zookeeper-client-rust verify
 ```
 
-## Version Synchronization
+## Versions
 
-`rust-prepare` verifies that `[workspace.package].version` in `Cargo.toml`
-matches the root Maven project version (stripped of `-SNAPSHOT`). During release
-preparation, the root `replace-rustclient-files-during-release` execution
-updates the C version headers, `Cargo.toml`, workspace `Cargo.lock` files, and
-parent POM versions. To synchronize versions manually:
+The Cargo manifests and the lockfiles carry no ZooKeeper version. The
+internal crates refer to one another by path only.
 
-```sh
-mvn -N antrun:run@replace-rustclient-files-during-release
-```
+The module POM inherits the project version from its parent. The module is
+a reactor module, so every release goal (`release:prepare`,
+`release:branch`, `release:update-versions` and `release:rollback`)
+updates its parent version together with the other reactor POMs.
+
+`rust-module.sh` gives the project version to cargo in the environment
+variable `ZOOKEEPER_VERSION`. Rust code that reports a version reads it at
+compile time, for example the `srvr` reply of the fake server. A plain
+cargo build has no value, and the code reports `unknown`.
+
+The drop-in libraries report `ZOO_VERSION` from
+`zookeeper-client-c/include/zookeeper_version.h`, because they share the
+public headers of the legacy C client. The drop-in `configure.ac` and
+`CMakeLists.txt` read their version from that header. With `-Pfull-build`,
+`release:prepare` runs the execution `replace-cclient-files-during-release`
+of the legacy C client, which writes the header. The other release goals do
+not write it. After a branch cut, change `ZOO_VERSION`, `CMakeLists.txt` and
+`configure.ac` of the legacy C client manually.

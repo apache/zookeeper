@@ -124,7 +124,6 @@ These files hold the shared frame of both halves. A change here affects every as
 | File | Content |
 |---|---|
 | `RS/Cargo.toml` | The crate, its lint table, the dependencies and the features. |
-| `RS/build.rs` | The check that the crate version equals `ZOO_VERSION`. |
 | `RS/cbindgen.toml` | The `zkrs.h` generator configuration. |
 | `RS/src/lib.rs` | The crate root. |
 | `RS/src/abi/mod.rs` | The module tree. |

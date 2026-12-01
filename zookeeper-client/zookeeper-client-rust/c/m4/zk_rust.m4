@@ -192,14 +192,6 @@ AS_IF([test "x$zk_rust_ok" = xyes], [
     [zk_rust_ok=no
      zk_rust_why="the workspace $RUST_WORKSPACE does not have the shim header of $zk_rust_own_phys/c (give the workspace of the drop-in sources)"])
 ])
-dnl Enforce version parity between Cargo workspace metadata and zookeeper_version.h.
-AS_IF([test "x$zk_rust_ok" = xyes], [
-  zk_rust_ws_version=`sed -n '/^\@<:@workspace.package\@:>@/,/^\@<:@/s/^version *= *"\(.*\)"/\1/p' "$RUST_WORKSPACE/Cargo.toml"`
-  zk_rust_zoo_version=`sed -n 's/^#define ZOO_VERSION "\(.*\)"/\1/p' "$srcdir/../../zookeeper-client-c/include/zookeeper_version.h"`
-  AS_IF([test "x$zk_rust_ws_version" != "x$zk_rust_zoo_version"],
-    [zk_rust_ok=no
-     zk_rust_why="the Rust workspace version $zk_rust_ws_version is not ZOO_VERSION $zk_rust_zoo_version"])
-])
 dnl Verify toolchain version constraints (cargo and rustc >= 1.85, or rustc for prebuilt libraries).
 AS_IF([test "x$zk_rust_ok" = xyes], [
   AS_IF([test -n "$with_rust_staticlib"], [

@@ -22,7 +22,9 @@
   <!--
   The Rust client and the drop-in C client libraries with the Rust core.
 
-  The rust profile of zookeeper-client adds this module:
+  zookeeper-client always lists this module. The property skipRust is true
+  by default, so a build without -Prust runs no work in this module. The
+  rust profile of this module sets skipRust to false.
   mvn -Pfull-build -Prust install builds the legacy C client and the Rust
   client. Cargo, autotools and make do the work, through
   maven/rust-module.sh. The module builds the workspace crates and the
@@ -45,6 +47,8 @@
   <description>ZooKeeper Rust client and the Rust core of the C client</description>
 
   <properties>
+    <!-- true skips all work of this module; the rust profile sets false -->
+    <skipRust>true</skipRust>
     <!-- plain, coverage (rust-test-coverage) or asan (rust-test-asan) -->
     <rust-test-mode>plain</rust-test-mode>
     <!-- the first port of the real-server tests; when it is empty, the real-server tests do not run -->
@@ -65,22 +69,6 @@
     <c-test-asan-arg> </c-test-asan-arg>
   </properties>
 
-  <!-- these modules give the generated jute records and the test server, and set the reactor order -->
-  <dependencies>
-    <dependency>
-      <groupId>org.apache.zookeeper</groupId>
-      <artifactId>zookeeper-jute</artifactId>
-      <version>${project.version}</version>
-      <scope>provided</scope>
-    </dependency>
-    <dependency>
-      <groupId>org.apache.zookeeper</groupId>
-      <artifactId>zookeeper</artifactId>
-      <version>${project.version}</version>
-      <scope>provided</scope>
-    </dependency>
-  </dependencies>
-
   <build>
     <plugins>
       <plugin>
@@ -94,6 +82,7 @@
               <goal>enforce</goal>
             </goals>
             <configuration>
+              <skip>${skipRust}</skip>
               <rules>
                 <requireProperty>
                   <property>rust-dropin</property>
@@ -110,6 +99,7 @@
               <goal>enforce</goal>
             </goals>
             <configuration>
+              <skip>${skipRust}</skip>
               <rules>
                 <requireProperty>
                   <property>rust-dropin-check</property>
@@ -125,6 +115,8 @@
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>
         <configuration>
+          <!-- the profile executions also use this configuration, so this skip applies to all executions -->
+          <skip>${skipRust}</skip>
           <workingDirectory>${project.basedir}</workingDirectory>
           <executable>sh</executable>
           <environmentVariables>
@@ -149,7 +141,7 @@
         </configuration>
         <executions>
           <execution>
-            <!-- checks the options, the toolchain and the version; makes the TLS and SASL decisions and fetches the crates -->
+            <!-- checks the options and the toolchain; makes the TLS and SASL decisions and fetches the crates -->
             <id>rust-prepare</id>
             <phase>process-sources</phase>
             <goals>
@@ -234,6 +226,17 @@
           </execution>
         </executions>
       </plugin>
+      <!--
+      Plain cargo builds also write into target. A build without -Prust
+      keeps that output. The other inherited plugins run as in every pom
+      module, so target exists for the release checks.
+      -->
+      <plugin>
+        <artifactId>maven-clean-plugin</artifactId>
+        <configuration>
+          <skip>${skipRust}</skip>
+        </configuration>
+      </plugin>
       <plugin>
         <artifactId>maven-deploy-plugin</artifactId>
         <configuration>
@@ -246,15 +249,17 @@
         <artifactId>apache-rat-plugin</artifactId>
         <configuration>
           <!--
-          The root pom excludes these files for a scan from the root. A scan
-          of this module uses paths relative to the module, so the module
-          gives the same excludes in that form.
+          A scan of this module uses paths relative to the module. These
+          excludes add to the excludes of the root pom.
           -->
           <excludes combine.children="append">
+            <!-- Cargo writes the lockfiles. The lockfile format has no comments. -->
             <exclude>**/Cargo.lock</exclude>
+            <!-- The build output and the fuzz inputs. git ignores them. -->
             <exclude>**/target/**</exclude>
             <exclude>fuzz/corpus/**</exclude>
             <exclude>fuzz/artifacts/**</exclude>
+            <!-- autoreconf writes these files into the drop-in project. git ignores them. -->
             <exclude>c/build-aux/**</exclude>
             <exclude>c/autom4te.cache/**</exclude>
             <exclude>c/configure</exclude>
@@ -272,9 +277,31 @@
 
   <profiles>
     <profile>
+      <!-- -Prust turns on all work of this module, also the work of the other profiles -->
+      <id>rust</id>
+      <properties>
+        <skipRust>false</skipRust>
+      </properties>
+      <!-- these modules give the generated jute records and the test server, and set the reactor order -->
+      <dependencies>
+        <dependency>
+          <groupId>org.apache.zookeeper</groupId>
+          <artifactId>zookeeper-jute</artifactId>
+          <version>${project.version}</version>
+          <scope>provided</scope>
+        </dependency>
+        <dependency>
+          <groupId>org.apache.zookeeper</groupId>
+          <artifactId>zookeeper</artifactId>
+          <version>${project.version}</version>
+          <scope>provided</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+    <profile>
       <!--
-      -Drust-dropin-check or -Drust-dropin-check=yes runs the link tests and the
-      public-API suites of the drop-in libraries. Each value of the property
+      With -Prust, -Drust-dropin-check or -Drust-dropin-check=yes runs the link
+      tests and the public-API suites of the drop-in libraries. Each value of the property
       activates this profile, so the script does nothing for no and false.
       -->
       <id>rust-dropin-check</id>
@@ -309,7 +336,7 @@
       </build>
     </profile>
     <profile>
-      <!-- -DskipCargoTest or -DskipTests skips the cargo tests -->
+      <!-- with -Prust, runs the cargo tests; -DskipCargoTest or -DskipTests skips them -->
       <id>cargo-test</id>
       <activation>
         <property>
@@ -348,7 +375,7 @@
       </build>
     </profile>
     <profile>
-      <!-- -DskipRustLint skips the lint checks -->
+      <!-- with -Prust, runs the lint checks; -DskipRustLint skips them -->
       <id>rust-lint</id>
       <activation>
         <property>
@@ -381,7 +408,7 @@
       </build>
     </profile>
     <profile>
-      <!-- opt-in with -Prust-integration: the Curator interop test of zk-recipes against real servers -->
+      <!-- opt-in with -Prust -Prust-integration: the Curator interop test of zk-recipes against real servers -->
       <id>rust-integration</id>
       <build>
         <plugins>

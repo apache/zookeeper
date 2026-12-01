@@ -17,7 +17,6 @@
 [package]
 name = "zk-driver"
 description = "Network transports, TLS and drivers for the ZooKeeper protocol core."
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

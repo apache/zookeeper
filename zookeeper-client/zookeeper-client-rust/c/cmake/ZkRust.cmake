@@ -23,9 +23,7 @@
 #   ZKRS_LIB          Path to the compiled zk-ffi static library archive
 #   ZKRS_NATIVE_LIBS  Runtime system libraries required to statically link Rust artifacts
 #   ZKRS_TARGET_CPU   The -C target-cpu value of the staticlib build, or empty for no flag
-#   ZK_VERSION_H      Header file supplying client version macros to zk-ffi/build.rs
 
-set(ZK_VERSION_H "${ZKC_DIR}/include/zookeeper_version.h")
 set(ZKRS_CARGO_DIR "${CMAKE_BINARY_DIR}/cargo")
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -138,7 +136,7 @@ else()
   add_custom_target(zkrs_cargo
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
             "CARGO_TARGET_DIR=${ZKRS_CARGO_DIR}"
-            "ZK_VERSION_H=${ZK_VERSION_H}" "CC_${zkrs_target_env}=${CMAKE_C_COMPILER}"
+            "CC_${zkrs_target_env}=${CMAKE_C_COMPILER}"
             "AR_${zkrs_target_env}=${CMAKE_AR}" ${ZKRS_TLS_ENV}
             ${zkrs_cargo_cmd} ${ZKRS_CARGO_SOURCE_ARGS} rustc --manifest-path "${ZKRS_WORKSPACE}/Cargo.toml" -p zk-ffi
             ${ZKRS_CARGO_FEATURES}

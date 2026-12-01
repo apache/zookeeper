@@ -17,7 +17,6 @@
 [package]
 name = "zk-jute"
 description = "Jute records and wire codecs for the ZooKeeper protocol."
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

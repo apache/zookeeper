@@ -52,12 +52,10 @@ zookeeper_mt.keep: $(ZKRS_SRCDIR)/abi/gen-exports.awk $(EXPORT_TSV)
 	$(EXPORT_GEN) -v flavor=mt -v fmt=keep $(EXPORT_TSV) >$@.tmp && mv -f $@.tmp $@
 
 # configure gives ZKRS_STATICLIB, the path of the zk-ffi staticlib.
-# zk-ffi/build.rs checks the crate version against ZK_VERSION_H.
 # Each cargo call gets ZKRS_CARGO_SOURCE_ARGS. With a vendor directory or
 # system crates, it holds --offline and the cargo-sources.toml of configure.
 # The staticlib call runs through ZKRS_CARGO_WRAP. When configure selects a
 # Rust target CPU, the wrapper adds -C target-cpu to the rustflags of cargo.
-ZK_VERSION_H = $(ZKC_ABS_SRCDIR)/include/zookeeper_version.h
 if ZKRS_PREBUILT
 # Another build made the staticlib. make never runs cargo here.
 $(ZKRS_STATICLIB):
@@ -71,7 +69,7 @@ else
 zkrs-force:
 zkrs-cargo: $(ZKRS_STATICLIB)
 $(ZKRS_STATICLIB): zkrs-force
-	MAKEFLAGS= MFLAGS= CARGO_TARGET_DIR=$(abs_builddir)/cargo ZK_VERSION_H=$(ZK_VERSION_H) \
+	MAKEFLAGS= MFLAGS= CARGO_TARGET_DIR=$(abs_builddir)/cargo \
 	  ZK_TLS_DEFAULT_CERT_FILE="$(ZK_TLS_DEFAULT_CERT_FILE)" ZK_TLS_DEFAULT_CERT_DIR="$(ZK_TLS_DEFAULT_CERT_DIR)" \
 	  CC_$(RUST_TARGET_ENV)="$(CC)" AR_$(RUST_TARGET_ENV)="$(AR)" \
 	  $(ZKRS_CARGO_WRAP) $(CARGO) $(ZKRS_CARGO_SOURCE_ARGS) rustc --manifest-path $(RUST_WORKSPACE)/Cargo.toml -p zk-ffi $(ZKRS_CARGO_FEATURES) \

@@ -17,7 +17,6 @@
 [package]
 name = "zk-testkit"
 description = "Deterministic test kit for the ZooKeeper protocol core."
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
