@@ -3085,6 +3085,21 @@ impl Rig {
         self.peer_drain_within(into, 0);
     }
 
+    /// Waits up to 200 ms until the peer can read, or until the client socket can write while the
+    /// driver holds unsent bytes. This is the readiness that a real event loop waits for.
+    fn wait_for_flow(&self) {
+        let unsent = match &self.io.conn {
+            Transport::Plain(_) => !self.io.tx_copy.is_empty(),
+            Transport::Tls(t) => t.has_unsent() || !self.io.tx_copy.is_empty(),
+            _ => false,
+        };
+        let mut fds = vec![PollFd::new(&self.peer, PollFlags::IN)];
+        if let Some(sock) = self.io.conn.sock().filter(|_| unsent) {
+            fds.push(PollFd::new(sock, PollFlags::OUT));
+        }
+        let _ = RealPoll.poll(&mut fds, 200);
+    }
+
     /// Reads available bytes currently buffered at the peer endpoint, waiting up to `ms`
     /// milliseconds for the initial byte.
     fn peer_drain_within(&self, into: &mut Vec<u8>, ms: i32) {
@@ -3489,14 +3504,19 @@ fn replies_match_as_frames_complete(tls: bool, sizes: &[usize], events: PollEven
         let mut replied = 0;
         // Count of replies sent while a TLS window holds no credit.
         let mut early = 0;
-        // Because the loop moves data by invoking `process`, a turn that delivers no additional
-        // bytes to the peer requires no wait.
+        // A turn that delivers no bytes to the peer does not show that the send is complete. The
+        // kernel can hold data until the peer sends a delayed ACK, so such a turn waits for
+        // readiness.
         for _ in 0..2000 {
             if replied == sizes.len() {
                 break;
             }
             let _ = r.process(write_ev());
+            let had = got.len();
             r.peer_drain_now(&mut got);
+            if got.len() == had {
+                r.wait_for_flow();
+            }
             let before = replied;
             while replied < sizes.len()
                 && got.len() >= starts[replied] + set_frame_len(sizes[replied])
