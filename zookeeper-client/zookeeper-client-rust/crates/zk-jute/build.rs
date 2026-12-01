@@ -16,10 +16,10 @@
 
 //! Verifies the presence of generated Jute protocol record sources prior to compilation.
 //!
-//! This build script does not invoke code generation directly. Jute protocol records
-//! are generated from `zookeeper.jute` during the Maven build lifecycle (`generate-sources`),
-//! matching the workflow of the canonical C client. If the generated Rust source module is
-//! absent, the build aborts with diagnostic guidance matching `configure.ac`.
+//! This build script does not generate code. The `rust` profile of `zookeeper-jute`
+//! (`-Prust`) generates the Jute records from `zookeeper.jute` in the `generate-sources`
+//! phase. The default Maven build does not write them. If the generated module is absent,
+//! the build stops and gives the Maven command that generates it.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +28,7 @@ use std::process::ExitCode;
 
 const GENERATED: &str = "src/generated/zookeeper_jute.rs";
 
-const MISSING: &str = "jute files are missing! Run 'mvn -pl zookeeper-jute generate-sources' from the top level directory.";
+const MISSING: &str = "jute files are missing! Run 'mvn -Prust -pl zookeeper-jute generate-sources' from the top level directory.";
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn main() -> ExitCode {

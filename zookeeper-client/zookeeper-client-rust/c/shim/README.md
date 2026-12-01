@@ -69,7 +69,7 @@ Security feature preprocessor definitions (`ZKS_WITH_TLS` / `HAVE_OPENSSL_H` and
 - **Rust Toolchain**: `rustc` and `cargo` 1.85 or later (precompiled staticlib workflows require only `rustc`).
 - **Crate Dependencies**: Online access for dependency retrieval or a populated local cache (`CARGO_HOME`, vendored directories, or system crate packages); verification utilizes `cargo fetch --locked`.
 - **C Build Systems**: GNU Autotools (`autoconf`, `automake`, `libtool`) or CMake 3.15 or later (CMake 3.17+ required for Mach-O dynamic library generation).
-- **Jute Code Generator**: Pre-generated `generated/zookeeper.jute.{c,h}` sources from the ZooKeeper Jute compiler.
+- **Jute Code Generator**: The generated `zookeeper-client-c/generated/zookeeper.jute.{c,h}` sources and `crates/zk-jute/src/generated/zookeeper_jute.rs`. Run `mvn -Prust -pl zookeeper-jute generate-sources` from the top-level directory to write them.
 
 ## Autotools Integration
 

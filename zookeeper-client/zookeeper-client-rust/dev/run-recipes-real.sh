@@ -55,7 +55,7 @@ for v in "$@"; do
     if [ ! -d "$ROOT/zookeeper-server/target/classes" ] ||
       [ ! -d "$ROOT/zookeeper-server/target/lib" ]; then
       echo "no HEAD server in $ROOT;" \
-        "run mvn -DskipTests install -pl zookeeper-server -am" >&2
+        "run mvn -Prust -DskipTests install -pl zookeeper-server -am" >&2
       exit 1
     fi
   else

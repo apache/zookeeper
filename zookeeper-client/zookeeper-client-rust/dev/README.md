@@ -38,10 +38,11 @@ invoke these scripts by path, do not rename or relocate them.
 ## Server Selection
 
 By default, live-server scripts launch the ZooKeeper server compiled from the
-current source tree (`HEAD`). Compile the server module first:
+current source tree (`HEAD`). Compile the server module first. With `-Prust`,
+this command also generates the Rust Jute records that the scripts compile:
 
 ```sh
-mvn -DskipTests install -pl zookeeper-server -am
+mvn -Prust -DskipTests install -pl zookeeper-server -am
 ```
 
 To test against a released ZooKeeper binary distribution instead of `HEAD`, set
@@ -67,6 +68,9 @@ and the generated Jute / RecordIO objects into a single relocatable object
 verifies the exported symbol set against `c/abi/symbols.tsv`, runs dynamic and
 static smoke binaries, and (when `ABI_CHECK=1`) executes `cargo xtask abi check`
 and `cargo xtask abi static`.
+
+The script needs the generated Jute sources. To write them, run
+`mvn -Prust -pl zookeeper-jute generate-sources` from the top-level directory.
 
 Example invocation:
 

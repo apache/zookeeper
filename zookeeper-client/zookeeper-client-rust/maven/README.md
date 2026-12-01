@@ -29,8 +29,14 @@ propagates Maven properties through environment variables.
 
 The `full-build` profile builds the native clients. The `rust` profile
 of `zookeeper-client` adds this module, so `-Prust` also builds the
-optional Rust client. When the module is in the reactor, it builds the
-Rust client. These properties configure the build.
+optional Rust client. The `rust` profile of `zookeeper-jute` generates
+the Rust Jute records into `crates/zk-jute/src/generated/`. It also
+runs the `RustGeneratorTest` checks of the generated code and of the
+fixtures in `crates/zk-jute/tests/fixtures`. Without `-Prust`,
+`zookeeper-jute` does not write into the Rust tree and does not check
+the Rust fixtures. When the module is in the
+reactor, it builds the Rust client. These properties configure the
+build.
 
 | Property | Default | Description |
 |---|---|---|
@@ -97,7 +103,7 @@ mvn -Pfull-build -Prust -Drust-tls=yes install
 mvn -Prust -Drust-dropin-check -Drust-test-port-base=23700 \
   -DskipCargoTest -pl zookeeper-client/zookeeper-client-rust -am install
 
-# The Rust module only. Build zookeeper-jute and zookeeper-server first.
+# The Rust module only. Build zookeeper-jute with -Prust and zookeeper-server first.
 mvn -Prust -pl zookeeper-client/zookeeper-client-rust verify
 
 # The real-server tests.

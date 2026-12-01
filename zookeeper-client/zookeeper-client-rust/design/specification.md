@@ -1208,7 +1208,7 @@ When the module is in the reactor, it builds the Rust client. The property `rust
 
 Reactor phase executions align with the C client build:
 
-- `generate-sources`: The `zookeeper-jute` module generates the Rust record definitions alongside the C definitions.
+- `generate-sources`: The `rust` profile of the `zookeeper-jute` module generates the Rust record definitions after the C definitions.
 - `process-sources`: The Rust module validates its properties, verifies that `cargo` and `rustc` meet the 1.85.0 MSRV, resolves TLS configuration via `abi/tls-probe.sh`, resolves the Rust target CPU via `abi/target-cpu.sh`, and executes `cargo fetch --locked`. The execution `dropin-autoreconf` then runs `autoreconf -if` in `c/`.
 - `compile`: Executes two distinct Cargo invocations: the C ABI static library via `cargo build -p zk-ffi --profile capi`, followed by the workspace build via `cargo build --workspace --release --exclude zk-ffi`. Compiled artifacts remain isolated within `target/cargo`. The execution `dropin-configure` then runs `c/configure` in `target/c-build`, and `dropin-install` runs `make clean` and `make install` into `target/c`. Each make goal has its own make call.
 - `test`: Governed by the `cargo-test` profile (active unless `-DskipCargoTest` is specified), executing under the same environment variables as the `cppunit` profile of `zookeeper-client-c` and interacting with `zkServer.sh`.
@@ -1221,11 +1221,13 @@ The execution `dropin-configure` gives `--prefix`, `--with-openssl`, `--with-sas
 
 ### Jute generation
 
-Rust serialization records are generated directly from `zookeeper.jute` through the established compilation pipeline. The generator class `org.apache.jute.compiler.RustGenerator` resides alongside `CGenerator` within `zookeeper-jute` and is invoked via `Rcc -l rust`. The execution `generate-Rust-Jute` in `zookeeper-jute/pom.xml` mirrors `generate-C-Jute`, directing generated output to `crates/zk-jute/src/generated/`, which is excluded from version control via `.gitignore`.
+Rust serialization records are generated directly from `zookeeper.jute` through the established compilation pipeline. The generator class `org.apache.jute.compiler.RustGenerator` resides alongside `CGenerator` within `zookeeper-jute` and is invoked via `Rcc -l rust`. The execution `generate-Rust-Jute` in `zookeeper-jute/pom.xml` mirrors `generate-C-Jute`, directing generated output to `crates/zk-jute/src/generated/`, which is excluded from version control via `.gitignore`. The execution is in the `rust` profile of `zookeeper-jute`, which `-Prust` activates together with the Rust module. Thus the default build writes no file in the Rust tree. A `zookeeper.jute` change that the Rust generator does not support does not fail the default Java build.
+
+`RustGeneratorTest` in `zookeeper-jute` has two kinds of tests. The tests that use their own Jute input always run. The tests that generate Rust code from `zookeeper.jute` or compare the committed fixtures in `crates/zk-jute/tests/fixtures` run only when the system property `zookeeper.jute.rust` is `true`. The `rust` profile sets this property for Surefire. After a change to a record in `zookeeper.jute`, `RustFixtures` writes the fixtures again.
 
 Code generation produces a single source file, `zookeeper_jute.rs`, defining public modules `pub mod data` and `pub mod proto` while omitting server-internal quorum, persistence, and transaction records. Each Jute record generates a Rust `struct` deriving `Debug`, `Clone`, `PartialEq`, `Eq`, and `Default`, and implementing the `Record` trait. Primitive mappings translate `int` to `i32`, `long` to `i64`, `boolean` to `bool`, `ustring` to `JString`, `buffer` to `JBuffer`, `vector<T>` to `JVec<T>`, and nested record references to their corresponding generated struct types. Encountering an unsupported Jute type halts code generation with a diagnostic identifying the offending record and field. Output generation is strictly deterministic, omitting timestamps, source paths, and non-deterministic hash iteration, ensuring byte-identical reproduction across runs without invoking `unsafe`, `unwrap`, or unchecked slice indexing.
 
-The build script in `zk-jute` does not generate code dynamically. Consistent with the C build system, it verifies the existence of pre-generated sources, halting with an actionable error message if files are missing: `"jute files are missing! Run 'mvn -pl zookeeper-jute generate-sources' from the top level directory."`
+The build script in `zk-jute` does not generate code dynamically. Consistent with the C build system, it verifies the existence of pre-generated sources, halting with an actionable error message if files are missing: `"jute files are missing! Run 'mvn -Prust -pl zookeeper-jute generate-sources' from the top level directory."`
 
 ### Versions
 
@@ -1245,7 +1247,7 @@ Scheduled ZooKeeper releases deliver fixes for dependency vulnerabilities as upd
 
 ### Source release
 
-The Rust codebase is distributed exclusively through official Apache Software Foundation source releases. All crate manifests declare `publish = false`, preventing accidental publication to crates.io or Maven Central. The `apache-release` Maven assembly descriptor packages the complete source repository and requires no structural modifications. Build output directories (`target/`) and generated Jute directories are excluded from source tarballs, requiring builds from source archives to execute `mvn -pl zookeeper-jute generate-sources` prior to compilation.
+The Rust codebase is distributed exclusively through official Apache Software Foundation source releases. All crate manifests declare `publish = false`, preventing accidental publication to crates.io or Maven Central. The `apache-release` Maven assembly descriptor packages the complete source repository and requires no structural modifications. Build output directories (`target/`) and generated Jute directories are excluded from source tarballs, requiring builds from source archives to execute `mvn -Prust -pl zookeeper-jute generate-sources` prior to compilation.
 
 Rust applications integrate the client by defining path dependencies pointing into unpacked source distributions for `apache-zookeeper` and `apache-zookeeper-recipes`. Internal implementation crates make no independent API stability guarantees. Internal workspace crates pin one another using exact `=x.y.z` version constraints matching the ZooKeeper release version. All newly introduced source files carry standard ASF license headers, and the Apache Rat excludes cover only lockfiles, build outputs, fuzz inputs and the files that `autoreconf` writes.
 

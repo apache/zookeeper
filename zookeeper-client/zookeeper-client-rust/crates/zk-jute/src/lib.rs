@@ -39,7 +39,7 @@
 //!
 //! Record structures are automatically generated from the upstream `zookeeper.jute` IDL
 //! specification via the `RustGenerator` compiler target in `zookeeper-jute`. To rebuild the
-//! generated records, execute `mvn -pl zookeeper-jute generate-sources` from the project
+//! generated records, execute `mvn -Prust -pl zookeeper-jute generate-sources` from the project
 //! repository root.
 
 #![forbid(unsafe_code)]

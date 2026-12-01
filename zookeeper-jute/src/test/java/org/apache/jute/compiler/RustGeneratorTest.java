@@ -36,10 +36,20 @@ import java.util.Map;
 import org.apache.jute.compiler.generated.ParseException;
 import org.apache.jute.compiler.generated.Rcc;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Verification test suite for Rust code generation and Jute binary serialization fixtures. */
+/**
+ * Verification test suite for Rust code generation and Jute binary serialization fixtures.
+ *
+ * <p>The tests that generate Rust code from {@code zookeeper.jute} or read the Rust fixtures run
+ * only with {@code -Prust}. Thus a change to {@code zookeeper.jute} does not fail the default
+ * Java build. The other tests use their own Jute input and always run.
+ */
 public class RustGeneratorTest {
+
+    /** The {@code rust} profile of {@code zookeeper-jute} sets this property. */
+    private static final String RUST_PROFILE = "zookeeper.jute.rust";
 
     private static final File JUTE = new File("src/main/resources/zookeeper.jute");
 
@@ -47,6 +57,7 @@ public class RustGeneratorTest {
             "../zookeeper-client/zookeeper-client-rust/crates/zk-jute/tests/fixtures");
 
     @Test
+    @EnabledIfSystemProperty(named = RUST_PROFILE, matches = "true")
     public void testOutputIsDeterministic(@TempDir Path dir) throws Exception {
         File a = dir.resolve("a").toFile();
         File b = dir.resolve("b").toFile();
@@ -114,6 +125,7 @@ public class RustGeneratorTest {
      * preventing cross-language drift.
      */
     @Test
+    @EnabledIfSystemProperty(named = RUST_PROFILE, matches = "true")
     public void testRustFixturesAreCurrent() throws Exception {
         assumeTrue(FIXTURES.isDirectory(), "the Rust fixture directory is not present");
         Map<String, byte[]> expected = RustFixtures.build(JUTE);
