@@ -1133,9 +1133,21 @@ public class QuorumCnxManager {
                     socket = new ServerSocket();
                 }
 
-                socket.setReuseAddress(true);
-                address = new InetSocketAddress(address.getHostString(), address.getPort());
-                socket.bind(address);
+                try {
+                    socket.setReuseAddress(true);
+                    address = new InetSocketAddress(address.getHostString(), address.getPort());
+                    socket.bind(address);
+                } catch (IOException e) {
+                    // The socket has already allocated a file descriptor at this point,
+                    // and the field serverSocket is only assigned once this method
+                    // returns normally, so the caller cannot close it.
+                    try {
+                        socket.close();
+                    } catch (IOException ce) {
+                        e.addSuppressed(ce);
+                    }
+                    throw e;
+                }
 
                 return socket;
             }
