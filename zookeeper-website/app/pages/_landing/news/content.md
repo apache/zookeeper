@@ -20,6 +20,26 @@ limitations under the License.
 
 ---
 
+**25 Nov, 2026: release 3.10.0 available**
+
+It is a major release and it introduces a lot of new features, bug fixes, stability and performance improvements most notably:
+
+- New ZooKeeper documentation design
+- Minimum JDK version is now 17, build and test with JDK 25
+- Automatic HostProvider selection based on connection string format
+- Netty is now an optional dependency
+- Secure Prometheus support
+- Multiple memory leaks in Zookeeper C Client
+- AdminServer disabled by default
+- Reverse DNS lookup is disabled by default in the SASL java client
+- FIPS mode enhancements
+
+205 jira tickets are included in the current release.
+
+See [ZooKeeper 3.10.0 Release Notes](https://zookeeper.apache.org/doc/r3.10.0/overview/release-notes) for details.
+
+---
+
 **2 Nov, 2026: release 3.9.7 available**
 
 This is a bugfix release for 3.9 branch.
