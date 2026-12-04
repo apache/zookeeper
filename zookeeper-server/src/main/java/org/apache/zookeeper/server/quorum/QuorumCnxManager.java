@@ -1133,9 +1133,18 @@ public class QuorumCnxManager {
                     socket = new ServerSocket();
                 }
 
-                socket.setReuseAddress(true);
-                address = new InetSocketAddress(address.getHostString(), address.getPort());
-                socket.bind(address);
+                try {
+                    socket.setReuseAddress(true);
+                    address = new InetSocketAddress(address.getHostString(), address.getPort());
+                    socket.bind(address);
+                } catch (IOException e) {
+                    try {
+                        socket.close();
+                    } catch (IOException ce) {
+                        e.addSuppressed(ce);
+                    }
+                    throw e;
+                }
 
                 return socket;
             }
