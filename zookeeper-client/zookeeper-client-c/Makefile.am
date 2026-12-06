@@ -30,7 +30,8 @@ if ENABLEGCOV
   AM_LDFLAGS = -lgcov
 endif
 
-pkginclude_HEADERS = include/zookeeper.h include/zookeeper_version.h include/zookeeper_log.h include/proto.h include/recordio.h generated/zookeeper.jute.h
+pkginclude_HEADERS = include/zookeeper.h include/zookeeper.hpp include/zookeeper_version.h \
+	include/zookeeper_log.h include/proto.h include/recordio.h generated/zookeeper.jute.h
 EXTRA_DIST=LICENSE
 
 HASHTABLE_SRC = src/hashtable/hashtable_itr.h src/hashtable/hashtable_itr.c \
@@ -123,6 +124,7 @@ TEST_SOURCES = \
 	tests/TestReadOnlyClient.cc \
 	tests/TestXid.cc \
 	tests/TestLogClientEnv.cc \
+	tests/TestCppWrapper.cc \
         tests/TestSASLAuth.cc \
 	$(NULL)
 
@@ -158,6 +160,33 @@ endif
 endif
 
 TESTS = $(check_PROGRAMS)
+
+# Compile-only checks of zookeeper.hpp. They cover every supported C++ standard, both build
+# modes, and -fno-exceptions, with warnings as errors. The flags come after CXXFLAGS, so this
+# -std value overrides the one that configure adds. An older compiler does not know the newer
+# standards, so the loop skips a standard that the compiler rejects.
+CPPWRAPPER_CHECK_FLAGS = -fsyntax-only -Wall -Wextra -Wpedantic -Werror
+check-local:
+	for std in c++11 c++14 c++17 c++20; do \
+	  if ! echo "" | $(CXX) -std=$$std -x c++ -fsyntax-only - >/dev/null 2>&1; then \
+	    echo "zookeeper.hpp compile check: skip -std=$$std, which $(CXX) does not support"; \
+	    continue; \
+	  fi; \
+	  for mode in "" -DTHREADED; do \
+	    for eh in "" -fno-exceptions; do \
+	      echo "zookeeper.hpp compile check: -std=$$std $$mode $$eh"; \
+	      $(CXX) $(DEFS) $(AM_CPPFLAGS) $(CPPFLAGS) $(CXXFLAGS) $(CPPWRAPPER_CHECK_FLAGS) \
+	        -std=$$std $$mode $$eh $(srcdir)/tests/CppWrapperCompileCheck.cc || exit 1; \
+	    done; \
+	  done; \
+	done
+	@# `-fsyntax-only` skips the warnings that need the optimizer. One full -O2 compile per
+	@# build mode finds them.
+	for mode in "" -DTHREADED; do \
+	  echo "zookeeper.hpp compile check: -O2 $$mode"; \
+	  $(CXX) $(DEFS) $(AM_CPPFLAGS) $(CPPFLAGS) $(CXXFLAGS) -O2 -Wall -Wextra -Wpedantic \
+	    -Werror $$mode -c -o /dev/null $(srcdir)/tests/CppWrapperCompileCheck.cc || exit 1; \
+	done
 
 clean-local: clean-check
 	$(RM) $(DX_CLEANFILES)
