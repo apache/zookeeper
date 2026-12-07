@@ -262,7 +262,8 @@ set(test_sources
   tests/ZooKeeperQuorumServer.cc
   tests/TestReadOnlyClient.cc
   tests/TestXid.cc
-  tests/TestLogClientEnv.cc)
+  tests/TestLogClientEnv.cc
+  tests/TestCppWrapper.cc)
 
 if(WANT_SYNCAPI)
   list(APPEND test_sources tests/PthreadMocks.cc)
