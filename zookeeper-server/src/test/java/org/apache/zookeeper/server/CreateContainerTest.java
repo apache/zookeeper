@@ -18,7 +18,6 @@
 
 package org.apache.zookeeper.server;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -371,17 +370,20 @@ public class CreateContainerTest extends ClientBase {
 
     @Test
     public void testDeleteContainerRequestSerialization() throws Exception {
-        // without mzxid, the request is written as servers before mzxid was added write it
-        ByteArrayOutputStream withoutMzxid = new ByteArrayOutputStream();
-        new DeleteContainerRequest("/foo").serialize(BinaryOutputArchive.getArchive(withoutMzxid), "request");
-        assertArrayEquals(serializePathOnly("/foo"), withoutMzxid.toByteArray());
+        for (long mzxid : new long[] {42, DeleteContainerRequest.ANY_MZXID}) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            new DeleteContainerRequest("/foo", mzxid).serialize(BinaryOutputArchive.getArchive(baos), "request");
+            DeleteContainerRequest read = new DeleteContainerRequest();
+            ByteBufferInputStream.byteBuffer2Record(ByteBuffer.wrap(baos.toByteArray()), read);
+            assertEquals("/foo", read.getPath());
+            assertEquals(mzxid, read.getMzxid());
+        }
 
-        ByteArrayOutputStream withMzxid = new ByteArrayOutputStream();
-        new DeleteContainerRequest("/foo", 42).serialize(BinaryOutputArchive.getArchive(withMzxid), "request");
+        // a request in the format from before mzxid was added is read without mzxid
         DeleteContainerRequest read = new DeleteContainerRequest();
-        ByteBufferInputStream.byteBuffer2Record(ByteBuffer.wrap(withMzxid.toByteArray()), read);
+        ByteBufferInputStream.byteBuffer2Record(ByteBuffer.wrap(serializePathOnly("/foo")), read);
         assertEquals("/foo", read.getPath());
-        assertEquals(42, read.getMzxid());
+        assertEquals(DeleteContainerRequest.ANY_MZXID, read.getMzxid());
     }
 
     private static byte[] serializePathOnly(String path) throws IOException {

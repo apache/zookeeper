@@ -62,9 +62,7 @@ public class DeleteContainerRequest implements Record {
     @Override
     public void serialize(OutputArchive archive, String tag) throws IOException {
         archive.writeBuffer(path.getBytes(StandardCharsets.UTF_8), "path");
-        if (mzxid != ANY_MZXID) {
-            archive.writeLong(mzxid, "mzxid");
-        }
+        archive.writeLong(mzxid, "mzxid");
     }
 
     @Override

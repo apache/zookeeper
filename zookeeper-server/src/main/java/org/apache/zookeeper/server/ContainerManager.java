@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.zookeeper.DeleteContainerRequest;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.common.Time;
+import org.apache.zookeeper.data.StatPersisted;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -186,9 +187,9 @@ public class ContainerManager {
 
     /**
      * @return the paths of the nodes to delete, each with the mzxid the node had when it was picked.
-     *         The mzxid is read before the node is checked, so a later change to the node's data,
-     *         which restarts its TTL, also changes the mzxid. Children added later are caught when
-     *         the request is processed, which only deletes an empty node.
+     *         Each node is checked against one consistent copy of its stat, and a later change to
+     *         the node's data, which restarts its TTL, also changes the mzxid. Children added later
+     *         are caught when the request is processed, which only deletes an empty node.
      */
     // VisibleForTesting
     protected Map<String, Long> getCandidates() {
@@ -198,7 +199,7 @@ public class ContainerManager {
             if (node == null) {
                 continue;
             }
-            long mzxid = getMzxid(node);
+            StatPersisted stat = copyStat(node);
             if (node.getChildren().isEmpty()) {
                 /*
                     cversion > 0: keep newly created containers from being deleted
@@ -206,8 +207,8 @@ public class ContainerManager {
                     container just before a container cleaning period the container
                     would be immediately be deleted.
                  */
-                if (node.stat.getCversion() > 0) {
-                    candidates.put(containerPath, mzxid);
+                if (stat.getCversion() > 0) {
+                    candidates.put(containerPath, stat.getMzxid());
                 } else {
                     /*
                         Users may not want unused containers to live indefinitely. Allow a system
@@ -215,7 +216,7 @@ public class ContainerManager {
                         to stay before being deleted
                      */
                     if ((maxNeverUsedIntervalMs != 0) && (getElapsed(node) > maxNeverUsedIntervalMs)) {
-                        candidates.put(containerPath, mzxid);
+                        candidates.put(containerPath, stat.getMzxid());
                     }
                 }
             }
@@ -223,13 +224,13 @@ public class ContainerManager {
         for (String ttlPath : zkDb.getDataTree().getTtls()) {
             DataNode node = zkDb.getDataTree().getNode(ttlPath);
             if (node != null) {
-                long mzxid = getMzxid(node);
+                StatPersisted stat = copyStat(node);
                 Set<String> children = node.getChildren();
                 if (children.isEmpty()) {
-                    if (EphemeralType.get(node.stat.getEphemeralOwner()) == EphemeralType.TTL) {
-                        long ttl = EphemeralType.TTL.getValue(node.stat.getEphemeralOwner());
+                    if (EphemeralType.get(stat.getEphemeralOwner()) == EphemeralType.TTL) {
+                        long ttl = EphemeralType.TTL.getValue(stat.getEphemeralOwner());
                         if ((ttl != 0) && (getElapsed(node) > ttl)) {
-                            candidates.put(ttlPath, mzxid);
+                            candidates.put(ttlPath, stat.getMzxid());
                         }
                     }
                 }
@@ -238,10 +239,17 @@ public class ContainerManager {
         return candidates;
     }
 
-    private static long getMzxid(DataNode node) {
+    /**
+     * Copies the node's stat under the node's lock, so its fields are consistent with each other.
+     * {@link #getElapsed} reads the mtime again afterwards, which is no older than the copy, and a
+     * newer mtime comes with a newer mzxid, so the delete request is rejected in that case.
+     */
+    private static StatPersisted copyStat(DataNode node) {
+        StatPersisted stat = new StatPersisted();
         synchronized (node) {
-            return node.stat.getMzxid();
+            stat.copyFrom(node.stat);
         }
+        return stat;
     }
 
     // VisibleForTesting
