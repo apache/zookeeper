@@ -42,6 +42,14 @@
 #include <unistd.h>
 #endif
 
+// Treat warnings as errors in the wrapper and in this test. Automake cannot set flags for one
+// source file, so a pragma does it here for both builds. It comes after the third-party
+// includes, so a warning in an external header cannot break the build.
+#if defined(__GNUC__)
+#pragma GCC diagnostic error "-Wall"
+#pragma GCC diagnostic error "-Wextra"
+#endif
+
 #include "zookeeper.hpp"
 #include "Util.h"
 

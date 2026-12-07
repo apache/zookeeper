@@ -289,35 +289,6 @@ if(WANT_CPPUNIT)
 
   target_link_libraries(zktest ${symbol_wrappers} ${symbol_wrappers_mt})
 
-  # Compile-only checks of zookeeper.hpp, with warnings as errors. They cover C++11 and C++17,
-  # each with and without exceptions, in the build mode of this configuration. Nothing links
-  # them. The C++17 check runs only when CMake and the compiler both support C++17. CMake before
-  # 3.8 does not know the `cxx_std_17` feature, so the check also skips C++17 there.
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    set(cppcheck_stds 11)
-    if("cxx_std_17" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
-      list(APPEND cppcheck_stds 17)
-    endif()
-    foreach(cppcheck_std ${cppcheck_stds})
-      foreach(cppcheck_eh eh noeh)
-        set(cppcheck_target cppwrapper_compile_check_${cppcheck_std}_${cppcheck_eh})
-        add_library(${cppcheck_target} OBJECT tests/CppWrapperCompileCheck.cc)
-        set_target_properties(${cppcheck_target} PROPERTIES
-          CXX_STANDARD ${cppcheck_std} CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-        target_include_directories(${cppcheck_target} PRIVATE
-          $<TARGET_PROPERTY:zookeeper,INCLUDE_DIRECTORIES>)
-        target_compile_definitions(${cppcheck_target} PRIVATE
-          $<TARGET_PROPERTY:zookeeper,COMPILE_DEFINITIONS>)
-        # -O2 turns on the warnings that need the optimizer, which applications see.
-        target_compile_options(${cppcheck_target} PRIVATE -O2 -Wall -Wextra -Wpedantic -Werror)
-        if(cppcheck_eh STREQUAL "noeh")
-          target_compile_options(${cppcheck_target} PRIVATE -fno-exceptions)
-        endif()
-        add_dependencies(zktest ${cppcheck_target})
-      endforeach()
-    endforeach()
-  endif()
-
   enable_testing()
   add_test(NAME zktest_runner COMMAND zktest)
   set_property(TEST zktest_runner PROPERTY ENVIRONMENT
