@@ -283,6 +283,8 @@ class Zookeeper_CppWrapper : public CPPUNIT_NS::TestFixture {
 #ifdef THREADED
     CPPUNIT_TEST(testSyncAbsentVsEmpty);
     CPPUNIT_TEST(testRemovalWaitsForRunningWatcher);
+    CPPUNIT_TEST(testRemovalWaitsForSessionEventCall);
+    CPPUNIT_TEST(testRemovalFromOwnWatcher);
     CPPUNIT_TEST(testRemoveAllRacesSyncWatchedRead);
     CPPUNIT_TEST(testSyncCrudAndExceptions);
     CPPUNIT_TEST(testSyncWatchedGetRetry);
@@ -3758,6 +3760,113 @@ public:
         sess.remove(path);
         sess.close();
         CPPUNIT_ASSERT_EQUAL(0, state->live.load());
+    }
+
+    // A session event reaches a path watcher but does not claim its watch. A removal by handle
+    // that starts during such a call finds the watch live and calls C. It must then wait for the
+    // call to end. The sync and the async removal each have their own wait, so the test uses
+    // both. A second handle takes over the session, so the server drops the first connection.
+    // C then sends a session event to every path watcher, one call after the other.
+    void testRemovalWaitsForSessionEventCall() {
+        struct call_state {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> finished{false};
+        };
+        auto make_slow = [](std::shared_ptr<call_state> c) {
+            return [c](const watch_event &evt) {
+                if (evt.type != event_type::session || c->entered.exchange(true)) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                c->finished.store(true);
+            };
+        };
+        const std::string path = unique_path("session_event_watcher");
+        std::error_code ec;
+        session sess = connect_and_wait();
+        sess.create(path, "v", open_acl_unsafe(), create_mode::persistent);
+        auto a = std::make_shared<call_state>();
+        auto b = std::make_shared<call_state>();
+        watch_handle handle_a;
+        watch_handle handle_b;
+        CPPUNIT_ASSERT(sess.exists(path, make_slow(a), ec, nullptr, &handle_a));
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(sess.exists(path, make_slow(b), ec, nullptr, &handle_b));
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(handle_a.valid() && handle_b.valid());
+
+        connect_options other_opts;
+        other_opts.previous_session = sess.get_client_id();
+        session other = session::connect(kHostPorts, other_opts, ec);
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(wait_condition([&]() { return a->entered.load() || b->entered.load(); }));
+
+        // C delivers the event to the two watchers in no fixed order. The first call is removed
+        // with the sync form, and the second with the async form. Local removal does not need
+        // the connection that the server dropped.
+        const bool a_first = a->entered.load();
+        std::shared_ptr<call_state> first = a_first ? a : b;
+        std::shared_ptr<call_state> second = a_first ? b : a;
+        const watch_handle first_handle = a_first ? handle_a : handle_b;
+        const watch_handle second_handle = a_first ? handle_b : handle_a;
+
+        sess.remove_watch(first_handle, true, ec);
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(first->finished.load());
+
+        CPPUNIT_ASSERT(wait_condition([&]() { return second->entered.load(); }));
+        sess.async_remove_watch(second_handle, true, void_callback(), ec);
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(second->finished.load());
+
+        // Closing `other` ends the server session, so the first handle expires.
+        other.close(ec);
+        sess.close(ec);
+        session cleanup = connect_and_wait();
+        cleanup.remove(path);
+        cleanup.close();
+    }
+
+    // A watcher that removes its own watch must not wait for itself. The node event claims the
+    // watch, so both forms report no_watcher. A wait for itself would block the completion
+    // thread, and close() would then hang. So the test bounds its wait, and it leaks the session
+    // when the watcher does not return.
+    void testRemovalFromOwnWatcher() {
+        const std::string path = unique_path("self_removal");
+        std::error_code ec;
+        session sess = connect_and_wait();
+        sess.create(path, "v", open_acl_unsafe(), create_mode::persistent);
+        auto own = std::make_shared<watch_handle>();
+        auto sync_rc = std::make_shared<std::atomic<int>>(1);
+        auto async_rc = std::make_shared<std::atomic<int>>(1);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        session *target = &sess;
+        (void)sess.get(
+            path,
+            [own, target, sync_rc, async_rc, done](const watch_event &evt) {
+                if (evt.type == event_type::session) {
+                    return;
+                }
+                std::error_code wec;
+                target->remove_watch(*own, false, wec);
+                sync_rc->store(wec.value());
+                target->async_remove_watch(*own, false, void_callback(), wec);
+                async_rc->store(wec.value());
+                done->store(true);
+            },
+            ec, 4096, own.get());
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(own->valid());
+        sess.set(path, "changed");
+        const bool returned = wait_condition([&]() { return done->load(); });
+        if (!returned) {
+            static_cast<void>(new session(std::move(sess)));
+        }
+        CPPUNIT_ASSERT(returned);
+        CPPUNIT_ASSERT_EQUAL(static_cast<int>(error_code::no_watcher), sync_rc->load());
+        CPPUNIT_ASSERT_EQUAL(static_cast<int>(error_code::no_watcher), async_rc->load());
+        sess.remove(path);
+        sess.close();
     }
 #endif // THREADED
 
