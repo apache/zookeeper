@@ -3063,6 +3063,50 @@ public:
 #ifdef THREADED
         (void)sess.get("/", watcher, ec);
         CPPUNIT_ASSERT(ec == error_code::system_error);
+
+        // The failed call also clears the output handle and stat. A caller that reuses one handle
+        // variable must not get the handle of an earlier watch back with the error.
+        const std::string path = unique_path("copy_failure");
+        sess.create(path, "v", open_acl_unsafe(), create_mode::persistent);
+        watch_handle prior;
+        znode_stat prior_stat;
+        CPPUNIT_ASSERT(sess.exists(path, [](const watch_event &) {}, ec, &prior_stat, &prior));
+        CPPUNIT_ASSERT(!ec);
+        CPPUNIT_ASSERT(prior.valid());
+        CPPUNIT_ASSERT(prior_stat != znode_stat());
+
+        watch_handle out = prior;
+        znode_stat out_stat = prior_stat;
+        CPPUNIT_ASSERT(!sess.exists(path, watcher, ec, &out_stat, &out));
+        CPPUNIT_ASSERT(ec == error_code::system_error);
+        CPPUNIT_ASSERT(!out.valid());
+        CPPUNIT_ASSERT(out_stat == znode_stat());
+
+        out = prior;
+        (void)sess.get(path, watcher, ec, 4096, &out);
+        CPPUNIT_ASSERT(ec == error_code::system_error);
+        CPPUNIT_ASSERT(!out.valid());
+
+        out = prior;
+        (void)sess.get_children(path, watcher, ec, &out);
+        CPPUNIT_ASSERT(ec == error_code::system_error);
+        CPPUNIT_ASSERT(!out.valid());
+
+        out = prior;
+        (void)sess.get_children2(path, watcher, ec, &out);
+        CPPUNIT_ASSERT(ec == error_code::system_error);
+        CPPUNIT_ASSERT(!out.valid());
+
+        // The throwing overload lets `std::bad_alloc` through, and also clears the handle.
+        out = prior;
+        bool threw = false;
+        try {
+            (void)sess.get(path, watcher, 4096, &out);
+        } catch (const std::bad_alloc &) {
+            threw = true;
+        }
+        CPPUNIT_ASSERT(threw);
+        CPPUNIT_ASSERT(!out.valid());
 #endif
 
         std::atomic<bool> synced{false};

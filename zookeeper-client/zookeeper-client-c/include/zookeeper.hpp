@@ -4967,6 +4967,7 @@ public:
                 std::error_code &ec,
                 znode_stat *out_stat = nullptr,
                 watch_handle *out_handle = nullptr) noexcept {
+        clear_watch_outputs(out_handle, out_stat);
         watcher_callback w;
         if (!detail::make_watcher_callback(std::forward<Watcher>(watcher), w)) {
             ec = make_error_code(error_code::system_error);
@@ -5017,6 +5018,7 @@ public:
                    std::error_code &ec,
                    std::size_t initial_buffer_size = 4096,
                    watch_handle *out_handle = nullptr) noexcept {
+        clear_watch_outputs(out_handle);
         watcher_callback w;
         if (!detail::make_watcher_callback(std::forward<Watcher>(watcher), w)) {
             ec = make_error_code(error_code::system_error);
@@ -5086,6 +5088,7 @@ public:
                                           Watcher &&watcher,
                                           std::error_code &ec,
                                           watch_handle *out_handle = nullptr) noexcept {
+        clear_watch_outputs(out_handle);
         watcher_callback w;
         if (!detail::make_watcher_callback(std::forward<Watcher>(watcher), w)) {
             ec = make_error_code(error_code::system_error);
@@ -5122,6 +5125,7 @@ public:
                                   Watcher &&watcher,
                                   std::error_code &ec,
                                   watch_handle *out_handle = nullptr) noexcept {
+        clear_watch_outputs(out_handle);
         watcher_callback w;
         if (!detail::make_watcher_callback(std::forward<Watcher>(watcher), w)) {
             ec = make_error_code(error_code::system_error);
@@ -5364,6 +5368,7 @@ public:
                 Watcher &&watcher,
                 znode_stat *out_stat = nullptr,
                 watch_handle *out_handle = nullptr) {
+        clear_watch_outputs(out_handle, out_stat);
         std::error_code ec;
         bool present = sync_exists_watcher_impl(
             path, watcher_callback(std::forward<Watcher>(watcher)), ec, out_stat, out_handle);
@@ -5400,6 +5405,7 @@ public:
                    Watcher &&watcher,
                    std::size_t initial_buffer_size = 4096,
                    watch_handle *out_handle = nullptr) {
+        clear_watch_outputs(out_handle);
         std::error_code ec;
         get_result res = sync_get_watcher_impl(path,
                                                watcher_callback(std::forward<Watcher>(watcher)),
@@ -5450,6 +5456,7 @@ public:
     std::vector<std::string> get_children(string_arg path,
                                           Watcher &&watcher,
                                           watch_handle *out_handle = nullptr) {
+        clear_watch_outputs(out_handle);
         std::error_code ec;
         std::vector<std::string> res = sync_get_children_watcher_impl(
             path, watcher_callback(std::forward<Watcher>(watcher)), ec, out_handle);
@@ -5483,6 +5490,7 @@ public:
     children_result get_children2(string_arg path,
                                   Watcher &&watcher,
                                   watch_handle *out_handle = nullptr) {
+        clear_watch_outputs(out_handle);
         std::error_code ec;
         children_result res = sync_get_children2_watcher_impl(
             path, watcher_callback(std::forward<Watcher>(watcher)), ec, out_handle);
@@ -6047,17 +6055,24 @@ private:
         return out;
     }
 
-    bool sync_exists_watcher_impl(string_arg path,
-                                  watcher_callback watcher,
-                                  std::error_code &ec,
-                                  znode_stat *out_stat,
-                                  watch_handle *out_handle) noexcept {
+    // A watched read clears its outputs before the first step that can fail. The public entry
+    // points call this before they wrap the watcher, because that step can also fail. A caller
+    // that reuses a handle variable then never gets the handle of an earlier watch after an error.
+    static void clear_watch_outputs(watch_handle *out_handle,
+                                    znode_stat *out_stat = nullptr) noexcept {
         if (out_handle != nullptr) {
             *out_handle = watch_handle();
         }
         if (out_stat != nullptr) {
             *out_stat = znode_stat();
         }
+    }
+
+    bool sync_exists_watcher_impl(string_arg path,
+                                  watcher_callback watcher,
+                                  std::error_code &ec,
+                                  znode_stat *out_stat,
+                                  watch_handle *out_handle) noexcept {
         zhandle_t *zh = zh_;
         detail::session_core *st = state_;
         if (zh == nullptr || st == nullptr || detail::in_io_thread_callback_for(st)) {
@@ -6091,9 +6106,6 @@ private:
                                      std::error_code &ec,
                                      std::size_t initial_buffer_size,
                                      watch_handle *out_handle) noexcept {
-        if (out_handle != nullptr) {
-            *out_handle = watch_handle();
-        }
         zhandle_t *zh = zh_;
         detail::session_core *st = state_;
         if (zh == nullptr || st == nullptr || detail::in_io_thread_callback_for(st)) {
@@ -6121,9 +6133,6 @@ private:
                                                             watcher_callback watcher,
                                                             std::error_code &ec,
                                                             watch_handle *out_handle) noexcept {
-        if (out_handle != nullptr) {
-            *out_handle = watch_handle();
-        }
         zhandle_t *zh = zh_;
         detail::session_core *st = state_;
         if (zh == nullptr || st == nullptr || detail::in_io_thread_callback_for(st)) {
@@ -6160,9 +6169,6 @@ private:
                                                     watcher_callback watcher,
                                                     std::error_code &ec,
                                                     watch_handle *out_handle) noexcept {
-        if (out_handle != nullptr) {
-            *out_handle = watch_handle();
-        }
         zhandle_t *zh = zh_;
         detail::session_core *st = state_;
         if (zh == nullptr || st == nullptr || detail::in_io_thread_callback_for(st)) {
