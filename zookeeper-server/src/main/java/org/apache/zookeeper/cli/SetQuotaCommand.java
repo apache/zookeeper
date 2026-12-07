@@ -234,30 +234,36 @@ public class SetQuotaCommand extends CliCommand {
         String statPath = quotaPath + "/" + Quotas.statNode;
         quotaPath = quotaPath + "/" + Quotas.limitNode;
         byte[] data;
+        boolean created = false;
 
         if (zk.exists(quotaPath, false) == null) {
-            // create the limit and stat nodes together, so a failure can't leave only one of them.
             // A stat node without a limit node isn't kept up to date, so replace it. The server
-            // computes the usage when the stat node is created.
-            List<Op> ops = new ArrayList<>();
-            if (zk.exists(statPath, false) != null) {
-                ops.add(Op.delete(statPath, -1));
+            // only computes the usage when the stat node is created, so it can't be refreshed with
+            // setData. Delete it in the same multi that creates the limit node, so it is only
+            // deleted if this call creates the quota, and create it again below; one multi
+            // shouldn't change the same node twice. Otherwise create the limit and stat nodes
+            // together, so a failure can't leave only one of them.
+            Op statOp = zk.exists(statPath, false) == null ? createStatOp(statPath) : Op.delete(statPath, -1);
+            try {
+                multi(zk, Arrays.asList(
+                        Op.create(quotaPath, quota.getStatsBytes(), ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT),
+                        statOp));
+                created = true;
+            } catch (KeeperException.NodeExistsException ne) {
+                if (!quotaPath.equals(ne.getPath())) {
+                    throw ne;
+                }
+                // another client created the quota since the check above, so update it below.
             }
-            ops.add(Op.create(quotaPath, quota.getStatsBytes(),
-                    ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT));
-            ops.add(createStatOp(statPath));
-            multi(zk, ops);
+        }
 
+        StatsTrack quotaStrack;
+        if (created) {
             data = zk.getData(quotaPath, false, new Stat());
-            StatsTrack quotaStrack = new StatsTrack(data);
-
-            data = zk.getData(statPath, false, new Stat());
-            StatsTrack statStrack = new StatsTrack(data);
-            checkQuota(quotaStrack, statStrack);
-
+            quotaStrack = new StatsTrack(data);
         } else {
             data = zk.getData(quotaPath, false, new Stat());
-            StatsTrack quotaStrack = new StatsTrack(data);
+            quotaStrack = new StatsTrack(data);
 
             if (quota.getCount() > -1) {
                 quotaStrack.setCount(quota.getCount());
@@ -271,21 +277,23 @@ public class SetQuotaCommand extends CliCommand {
             if (quota.getByteHardLimit() > -1L) {
                 quotaStrack.setByteHardLimit(quota.getByteHardLimit());
             }
+        }
 
-            // the stat node is missing if an earlier call failed after creating the limit node.
-            // Only create it while the limit node still exists.
-            if (zk.exists(statPath, false) == null) {
-                try {
-                    multi(zk, Arrays.asList(Op.check(quotaPath, -1), createStatOp(statPath)));
-                } catch (KeeperException.NodeExistsException ne) {
-                    //do nothing
-                }
+        // the stat node is missing if this call deleted a stale one above, or if an earlier call
+        // failed after creating the limit node. Only create it while the limit node still exists.
+        if (zk.exists(statPath, false) == null) {
+            try {
+                multi(zk, Arrays.asList(Op.check(quotaPath, -1), createStatOp(statPath)));
+            } catch (KeeperException.NodeExistsException ne) {
+                //do nothing
             }
+        }
 
-            data = zk.getData(statPath, false, new Stat());
-            StatsTrack statStrack = new StatsTrack(data);
-            checkQuota(quotaStrack, statStrack);
+        data = zk.getData(statPath, false, new Stat());
+        StatsTrack statStrack = new StatsTrack(data);
+        checkQuota(quotaStrack, statStrack);
 
+        if (!created) {
             zk.setData(quotaPath, quotaStrack.getStatsBytes(), -1);
         }
 

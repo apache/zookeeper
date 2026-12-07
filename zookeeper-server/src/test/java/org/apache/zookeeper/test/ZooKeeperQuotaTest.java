@@ -30,10 +30,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.KeeperException.QuotaExceededException;
 import org.apache.zookeeper.Op;
+import org.apache.zookeeper.OpResult;
 import org.apache.zookeeper.Quotas;
 import org.apache.zookeeper.StatsTrack;
 import org.apache.zookeeper.ZooDefs.Ids;
@@ -593,6 +595,107 @@ public class ZooKeeperQuotaTest extends ClientBase {
 
         assertNull(zk.exists(Quotas.limitPath(path), false));
         assertNull(zk.exists(Quotas.statPath(path), false));
+    }
+
+    @Test
+    public void testConcurrentSetQuotaKeepsStatNode() throws Exception {
+        final String path = "/" + UUID.randomUUID();
+        zk.create(path, "data".getBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        zk.create(path + "/c1", "data".getBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        StatsTrack st = new StatsTrack();
+        st.setCountHardLimit(2);
+
+        // a client that finds no limit node just before another client creates the quota
+        AtomicBoolean raced = new AtomicBoolean(false);
+        try (ZooKeeper racingZk = new ZooKeeper(hostPort, CONNECTION_TIMEOUT, event -> { }) {
+            @Override
+            public Stat exists(String p, boolean watch) throws KeeperException, InterruptedException {
+                Stat stat = super.exists(p, watch);
+                if (p.equals(Quotas.limitPath(path)) && raced.compareAndSet(false, true)) {
+                    try {
+                        SetQuotaCommand.createQuota(zk, path, st);
+                    } catch (MalformedPathException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+                return stat;
+            }
+        }) {
+            SetQuotaCommand.createQuota(racingZk, path, st);
+        }
+
+        assertTrue(raced.get());
+        validateRepairedQuota(path, 2, 8L);
+    }
+
+    @Test
+    public void testFailedSetQuotaKeepsConcurrentlyCreatedQuota() throws Exception {
+        final String path = "/" + UUID.randomUUID();
+        zk.create(path, "data".getBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        zk.create(path + "/c1", "data".getBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        StatsTrack st = new StatsTrack();
+        st.setCountHardLimit(2);
+
+        // a client that finds no limit node just before another client creates the quota,
+        // and then loses its connection before its multi reaches the server
+        AtomicBoolean raced = new AtomicBoolean(false);
+        try (ZooKeeper racingZk = new ZooKeeper(hostPort, CONNECTION_TIMEOUT, event -> { }) {
+            @Override
+            public Stat exists(String p, boolean watch) throws KeeperException, InterruptedException {
+                Stat stat = super.exists(p, watch);
+                if (p.equals(Quotas.limitPath(path)) && raced.compareAndSet(false, true)) {
+                    try {
+                        SetQuotaCommand.createQuota(zk, path, st);
+                    } catch (MalformedPathException e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+                return stat;
+            }
+
+            @Override
+            public List<OpResult> multi(Iterable<Op> ops) throws KeeperException, InterruptedException {
+                throw new KeeperException.ConnectionLossException();
+            }
+        }) {
+            assertThrows(KeeperException.ConnectionLossException.class,
+                    () -> SetQuotaCommand.createQuota(racingZk, path, st));
+        }
+
+        // the quota the other client created is still enforced
+        assertTrue(raced.get());
+        validateRepairedQuota(path, 2, 8L);
+    }
+
+    @Test
+    public void testSetQuotaWhenStatNodeAppearsConcurrently() throws Exception {
+        final String path = "/" + UUID.randomUUID();
+        zk.create(path, "data".getBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        zk.create(path + "/c1", "data".getBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        StatsTrack st = new StatsTrack();
+        st.setCountHardLimit(2);
+
+        // a client that finds neither quota node just before a stat node is created alone
+        AtomicBoolean raced = new AtomicBoolean(false);
+        try (ZooKeeper racingZk = new ZooKeeper(hostPort, CONNECTION_TIMEOUT, event -> { }) {
+            @Override
+            public Stat exists(String p, boolean watch) throws KeeperException, InterruptedException {
+                Stat stat = super.exists(p, watch);
+                if (p.equals(Quotas.statPath(path)) && raced.compareAndSet(false, true)) {
+                    zk.create(p, new StatsTrack().getStatsBytes(), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+                }
+                return stat;
+            }
+        }) {
+            KeeperException.NodeExistsException e = assertThrows(KeeperException.NodeExistsException.class,
+                    () -> SetQuotaCommand.createQuota(racingZk, path, st));
+            assertEquals(Quotas.statPath(path), e.getPath());
+        }
+
+        // a retry replaces the stat node
+        assertTrue(raced.get());
+        SetQuotaCommand.createQuota(zk, path, st);
+        validateRepairedQuota(path, 2, 8L);
     }
 
     @Test
