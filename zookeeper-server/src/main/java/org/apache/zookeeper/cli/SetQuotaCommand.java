@@ -19,6 +19,7 @@
 package org.apache.zookeeper.cli;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.apache.commons.cli.CommandLine;
 import org.apache.commons.cli.DefaultParser;
@@ -28,6 +29,8 @@ import org.apache.commons.cli.Options;
 import org.apache.commons.cli.ParseException;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.Op;
+import org.apache.zookeeper.OpResult;
 import org.apache.zookeeper.Quotas;
 import org.apache.zookeeper.StatsTrack;
 import org.apache.zookeeper.ZKUtil;
@@ -231,28 +234,36 @@ public class SetQuotaCommand extends CliCommand {
         String statPath = quotaPath + "/" + Quotas.statNode;
         quotaPath = quotaPath + "/" + Quotas.limitNode;
         byte[] data;
+        boolean created = false;
 
         if (zk.exists(quotaPath, false) == null) {
-            zk.create(quotaPath, quota.getStatsBytes(),
-                    ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+            // A stat node without a limit node isn't kept up to date, so replace it. The server
+            // only computes the usage when the stat node is created, so it can't be refreshed with
+            // setData. Delete it in the same multi that creates the limit node, so it is only
+            // deleted if this call creates the quota, and create it again below; one multi
+            // shouldn't change the same node twice. Otherwise create the limit and stat nodes
+            // together, so a failure can't leave only one of them.
+            Op statOp = zk.exists(statPath, false) == null ? createStatOp(statPath) : Op.delete(statPath, -1);
+            try {
+                multi(zk, Arrays.asList(
+                        Op.create(quotaPath, quota.getStatsBytes(), ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT),
+                        statOp));
+                created = true;
+            } catch (KeeperException.NodeExistsException ne) {
+                if (!quotaPath.equals(ne.getPath())) {
+                    throw ne;
+                }
+                // another client created the quota since the check above, so update it below.
+            }
+        }
 
-            StatsTrack stats = new StatsTrack();
-            stats.setCount(0);
-            stats.setBytes(0L);
-
-            zk.create(statPath, stats.getStatsBytes(),
-                    ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
-
+        StatsTrack quotaStrack;
+        if (created) {
             data = zk.getData(quotaPath, false, new Stat());
-            StatsTrack quotaStrack = new StatsTrack(data);
-
-            data = zk.getData(statPath, false, new Stat());
-            StatsTrack statStrack = new StatsTrack(data);
-            checkQuota(quotaStrack, statStrack);
-
+            quotaStrack = new StatsTrack(data);
         } else {
             data = zk.getData(quotaPath, false, new Stat());
-            StatsTrack quotaStrack = new StatsTrack(data);
+            quotaStrack = new StatsTrack(data);
 
             if (quota.getCount() > -1) {
                 quotaStrack.setCount(quota.getCount());
@@ -266,15 +277,58 @@ public class SetQuotaCommand extends CliCommand {
             if (quota.getByteHardLimit() > -1L) {
                 quotaStrack.setByteHardLimit(quota.getByteHardLimit());
             }
+        }
 
-            data = zk.getData(statPath, false, new Stat());
-            StatsTrack statStrack = new StatsTrack(data);
-            checkQuota(quotaStrack, statStrack);
+        // the stat node is missing if this call deleted a stale one above, or if an earlier call
+        // failed after creating the limit node. Only create it while the limit node still exists.
+        if (zk.exists(statPath, false) == null) {
+            try {
+                multi(zk, Arrays.asList(Op.check(quotaPath, -1), createStatOp(statPath)));
+            } catch (KeeperException.NodeExistsException ne) {
+                //do nothing
+            }
+        }
 
+        data = zk.getData(statPath, false, new Stat());
+        StatsTrack statStrack = new StatsTrack(data);
+        checkQuota(quotaStrack, statStrack);
+
+        if (!created) {
             zk.setData(quotaPath, quotaStrack.getStatsBytes(), -1);
         }
 
         return true;
+    }
+
+    /**
+     * Runs the operations with {@link ZooKeeper#multi}, but throws the exception of the failed
+     * operation with its path, like the single operations do.
+     */
+    static void multi(ZooKeeper zk, List<Op> ops) throws KeeperException, InterruptedException {
+        try {
+            zk.multi(ops);
+        } catch (KeeperException e) {
+            List<OpResult> results = e.getResults();
+            if (results != null) {
+                for (int i = 0; i < results.size(); i++) {
+                    OpResult result = results.get(i);
+                    if (result instanceof OpResult.ErrorResult && ((OpResult.ErrorResult) result).getErr() != 0) {
+                        KeeperException.Code code = KeeperException.Code.get(((OpResult.ErrorResult) result).getErr());
+                        KeeperException withPath = KeeperException.create(code, ops.get(i).getPath());
+                        withPath.initCause(e);
+                        throw withPath;
+                    }
+                }
+            }
+            throw e;
+        }
+    }
+
+    private static Op createStatOp(String statPath) {
+        StatsTrack stats = new StatsTrack();
+        stats.setCount(0);
+        stats.setBytes(0L);
+        return Op.create(statPath, stats.getStatsBytes(), ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
     }
 
     private static void checkQuota(StatsTrack quotaStrack, StatsTrack statStrack) {
