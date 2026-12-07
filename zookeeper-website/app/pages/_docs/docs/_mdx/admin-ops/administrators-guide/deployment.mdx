@@ -31,6 +31,11 @@ set of platforms.
 - **Native Client** is a client
   implemented in C, similar to the Java client, used by applications
   to connect to a ZooKeeper ensemble.
+- **Rust Client** is an optional client
+  implemented in Rust, used by applications to connect to a ZooKeeper
+  ensemble. Its shared core also builds ABI-compatible replacements for
+  the Native Client libraries that existing C and C++ applications can
+  use without source changes.
 - **Contrib** refers to multiple
   optional add-on components.
 
@@ -39,13 +44,13 @@ running each component on different operating system platforms.
 
 ### Support Matrix
 
-| Operating System | Client                     | Server                     | Native Client              | Contrib                    |
-| ---------------- | -------------------------- | -------------------------- | -------------------------- | -------------------------- |
-| GNU/Linux        | Development and Production | Development and Production | Development and Production | Development and Production |
-| Solaris          | Development and Production | Development and Production | Not Supported              | Not Supported              |
-| FreeBSD          | Development and Production | Development and Production | Not Supported              | Not Supported              |
-| Windows          | Development and Production | Development and Production | Not Supported              | Not Supported              |
-| Mac OS X         | Development Only           | Development Only           | Not Supported              | Not Supported              |
+| Operating System | Client                     | Server                     | Native Client              | Rust Client                | Contrib                    |
+| ---------------- | -------------------------- | -------------------------- | -------------------------- | -------------------------- | -------------------------- |
+| GNU/Linux        | Development and Production | Development and Production | Development and Production | Development and Production | Development and Production |
+| Solaris          | Development and Production | Development and Production | Not Supported              | Not Supported              | Not Supported              |
+| FreeBSD          | Development and Production | Development and Production | Not Supported              | Not Supported              | Not Supported              |
+| Windows          | Development and Production | Development and Production | Not Supported              | Not Supported              | Not Supported              |
+| Mac OS X         | Development Only           | Development Only           | Not Supported              | Development Only           | Not Supported              |
 
 For any operating system not explicitly mentioned as supported in
 the matrix, components may or may not work. The ZooKeeper community
@@ -66,6 +71,15 @@ ensemble, and we also recommend that they run on separate
 machines. At Yahoo!, ZooKeeper is usually deployed on
 dedicated RHEL boxes, with dual-core processors, 2GB of RAM,
 and 80GB IDE hard drives.
+
+The Rust Client is optional and requires Rust 1.85 or later (with Cargo)
+only when building the Rust crates or the drop-in C libraries; building
+the drop-in libraries also requires the Native Client C toolchain.
+ZooKeeper servers, the Java client, and the standard Native Client have
+no Rust dependency, and applications linking against the drop-in
+libraries do not require Rust at runtime. See the
+[Rust Binding](/developer/programmers-guide/bindings#rust-binding)
+section of the Programmer's Guide for build instructions.
 
 ## Clustered (Multi-Server) Setup
 
@@ -189,7 +203,7 @@ $ bin/zkCli.sh -server 127.0.0.1:2181
 
 If you want to set up ZooKeeper for development purposes, you will
 probably want to set up a single server instance of ZooKeeper, and then
-install either the Java or C client-side libraries and bindings on your
+install the Java, C or Rust client-side libraries and bindings on your
 development machine.
 
 The steps to setting up a single server instance are the similar

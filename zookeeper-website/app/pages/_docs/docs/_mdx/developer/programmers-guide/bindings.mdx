@@ -1,9 +1,9 @@
 ---
 title: "Bindings"
-description: "Documents the Java and C client library bindings for ZooKeeper, including the ZooKeeper class, callbacks, POSIX-style C API, multithreaded and single-threaded libraries."
+description: "Documents the Java, C, and Rust client library bindings for ZooKeeper, including the ZooKeeper class, callbacks, POSIX-style C API, multithreaded and single-threaded libraries, and the Rust crate and drop-in C libraries."
 ---
 
-The ZooKeeper client libraries come in two languages: Java and C.
+The ZooKeeper client libraries come in three languages: Java, C, and Rust.
 The following sections describe these.
 
 ## Java Binding
@@ -265,3 +265,78 @@ you have to remember to
   See *.../trunk/zookeeper-client/zookeeper-client-c/src/cli.c* for an example
   of a C client implementation
 </Callout>
+
+## Rust Binding
+
+The optional Rust binding lives in _zookeeper-client/zookeeper-client-rust_ as a Cargo workspace built around a shared Rust core that produces two client artifacts:
+
+- The **apache-zookeeper** crate (library name `apache_zookeeper`), an asynchronous native Rust client. With default features enabled, network I/O runs as a task on the caller's multithreaded Tokio runtime on Unix, or on a dedicated background thread in other environments.
+- Drop-in replacements for the C client libraries (_zookeeper_st_ and _zookeeper_mt_) that preserve the public headers, exported symbols, and library names so existing C and C++ applications can link against them without source changes. TLS is handled through rustls rather than OpenSSL.
+
+The workspace also provides the **apache-zookeeper-recipes** crate, which implements a tree cache along with distributed lock and leader latch recipes compatible with Apache Curator.
+
+Because these crates are not published to crates.io, applications depend on **apache-zookeeper** by path from a ZooKeeper source checkout. Before running Cargo for the first time, generate the Jute protocol bindings from _zookeeper-jute/src/main/resources/zookeeper.jute_ from the repository root (a Maven build with `-Prust` runs this automatically):
+
+```bash
+mvn -Prust -pl zookeeper-jute generate-sources
+```
+
+Then reference the crate in your application's _Cargo.toml_:
+
+```toml
+[dependencies]
+apache-zookeeper = { path = "/path/to/zookeeper/zookeeper-client/zookeeper-client-rust/crates/zk-client" }
+```
+
+The minimum supported Rust version (MSRV) is 1.85.
+
+<Callout type="info">
+
+See the [Rust Example](/developer/rust-example) for a complete client application.
+
+</Callout>
+
+### Cargo Features
+
+The **apache-zookeeper** crate exposes the following Cargo features (`tokio`, `tracing`, and `stream` are enabled by default):
+
+- `tokio`: Tokio I/O driver (Unix only).
+- `tracing`: Emit diagnostic events via the `tracing` crate.
+- `log`: Emit diagnostic events via the `log` crate when `tracing` is disabled.
+- `stream`: Implement `futures_core::Stream` for persistent watchers.
+- `blocking`: Provide a synchronous `blocking::Client` wrapper for applications without an async runtime.
+- `tls-ring`, `tls-aws-lc-rs`, `tls-aws-lc-rs-fips`: Enable rustls TLS support (`tls-rustls`) backed by the selected cryptographic provider. These features are mutually exclusive; enable at most one.
+- `tls-platform-verifier`: Validate certificates against the operating system trust store and policy. Requires `tls-ring` or `tls-aws-lc-rs` (incompatible with `tls-aws-lc-rs-fips`).
+- `sasl`: Enable SASL DIGEST-MD5 authentication.
+- `sasl-gssapi`: Enable Kerberos GSSAPI SASL authentication in addition to DIGEST-MD5, linking against the system GSSAPI library.
+- `serde`: Enable `serde` serialization for value types such as `Stat`, `Acl`, and `CreateMode`.
+
+Avoid building with `--all-features`, as enabling multiple TLS crypto providers causes a compile error.
+
+### Building with Maven
+
+Activate the `rust` Maven profile to include the Rust client in the build; without `-Prust`, the Rust module is skipped and no Rust toolchain is required. To build the Java client, the native C client, the Rust crates, and the drop-in C libraries from the repository root:
+
+```bash
+mvn clean install -DskipTests -Pfull-build -Prust
+```
+
+Cargo build artifacts are written to _zookeeper-client/zookeeper-client-rust/target/cargo_, and the drop-in libraries, headers, and pkg-config files are staged under _zookeeper-client/zookeeper-client-rust/target/c_. Common Maven properties include:
+
+- `-Drust-dropin=no`: Build only the Rust crates and skip the drop-in C libraries.
+- `-Drust-tls=yes` / `-Drust-tls-provider=<provider>`: TLS support in the Rust core is enabled automatically when OpenSSL headers are detected on the host (though the Rust core uses rustls and does not link OpenSSL); pass `-Drust-tls=yes` to enable TLS without OpenSSL headers, and `-Drust-tls-provider` to select `ring` (default), `aws-lc-rs`, or `aws-lc-rs-fips`.
+- `-DskipRustLint`: Skip `cargo fmt` and `cargo clippy` checks (otherwise the `rustfmt` and `clippy` toolchain components must be installed).
+
+See _zookeeper-client/zookeeper-client-rust/maven/README.md_ for the full set of module properties and profiles.
+
+### Building with Cargo
+
+Once the Jute sources have been generated, you can build and test the Rust crates directly with Cargo from _zookeeper-client/zookeeper-client-rust_:
+
+```bash
+cargo build --release
+cargo test
+cargo build -p apache-zookeeper --features blocking,tls-ring
+```
+
+The drop-in C libraries under _zookeeper-client/zookeeper-client-rust/c_ use the same **autoconf**, **automake**, and **libtool** workflow as the native C client (`autoreconf -if`, `./configure`, and `make`). `configure` accepts the standard C client options alongside Rust-specific flags such as `--with-rust-tls` and `--with-rust-tls-provider` (see `./configure --help`). The drop-in build also consumes the generated C Jute sources produced by the `generate-sources` command above.
