@@ -4,6 +4,7 @@
     "programmers-guide",
     "use-cases",
     "java-example",
+    "rust-example",
     "basic-tutorial",
     "recipes",
     "external:[API Docs](/apidocs/zookeeper-server/index.html)"
