@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/maven-v4_0_0.xsd">
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/maven-v4_0_0.xsd">
   <!--
   /**
    * Licensed to the Apache Software Foundation (ASF) under one
@@ -26,7 +24,7 @@
   <parent>
     <groupId>org.apache.zookeeper</groupId>
     <artifactId>parent</artifactId>
-    <version>3.10.0-SNAPSHOT</version>
+    <version>3.11.0-SNAPSHOT</version>
     <relativePath>..</relativePath>
   </parent>
 
@@ -36,9 +34,10 @@
   <description>Apache ZooKeeper Website built with React and TypeScript</description>
 
   <properties>
-    <node.version>v22.20.0</node.version>
+    <node.version>v24.18.1</node.version>
     <npm.version>11.6.2</npm.version>
     <website.ci.command>ci</website.ci.command>
+    <dependency-check.skip>true</dependency-check.skip>
   </properties>
 
   <build>

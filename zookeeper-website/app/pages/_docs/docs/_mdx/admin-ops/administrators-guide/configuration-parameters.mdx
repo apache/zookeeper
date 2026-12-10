@@ -624,6 +624,30 @@ property, when available, is noted below.
   **New in 3.6.0:**
   The size threshold after which a request is considered a large request. If it is -1, then all requests are considered small, effectively turning off large request throttling. The default is -1.
 
+* _multiRead.maxOps_ :
+  (Java system property: **zookeeper.multiRead.maxOps**)
+  **New in 3.9.7:**
+  The maximum number of read operations (getData / getChildren) permitted in a single
+  multiRead request. A multiRead can amplify a request that is small on the wire into a
+  very large in-memory response, because every sub-operation result is materialized and
+  held in memory before the response is serialized. This limit, together with
+  _multiRead.maxResponseBytes_, bounds that amplification. A multiRead exceeding this
+  count is rejected with a BadArguments (Code = BADARGUMENTS) error and is not executed.
+  Note that neither _jute.maxbuffer_ nor _largeRequestMaxBytes_ protects against this,
+  as both bound only the inbound request, not the response it generates. Set to 0 (or a
+  negative value) to disable the check. The default is 1000.
+
+* _multiRead.maxResponseBytes_ :
+  (Java system property: **zookeeper.multiRead.maxResponseBytes**)
+  **New in 3.9.7:**
+  The maximum cumulative size, in bytes, of the data materialized while serving a single
+  multiRead request. This is the primary guard against a multiRead response-amplification
+  denial of service. The server accumulates the size of each sub-operation result as the
+  request is processed and rejects the request with a BadArguments (Code = BADARGUMENTS)
+  error as soon as the running total exceeds this value, before the full response is built
+  in heap. Set to 0 (or a negative value) to disable the check. The default is 67108864
+  (64 \* 1024 \* 1024, i.e. 64 MB).
+
 - _outstandingHandshake.limit_
   (Java system property only: **zookeeper.netty.server.outstandingHandshake.limit**)
   The maximum in-flight TLS handshake connections could have in ZooKeeper,
@@ -1135,14 +1159,14 @@ the integrity of IP-based access controls.
   in such case, both Java and C client will close the session with server thereafter,
   without further attempts on retrying to reconnect.
 
-This configuration is shorthand for **enforce.auth.enabled=true** and **enforce.auth.scheme=sasl**
+  This configuration is shorthand for **enforce.auth.enabled=true** and **enforce.auth.scheme=sasl**
 
-By default, this feature is disabled. Users who would like to opt-in can enable the feature
-by setting **sessionRequireClientSASLAuth** to **true**.
+  By default, this feature is disabled. Users who would like to opt-in can enable the feature
+  by setting **sessionRequireClientSASLAuth** to **true**.
 
-This feature overrules the <emphasis role="bold">zookeeper.allowSaslFailedClients</emphasis> option, so even if server is
-configured to allow clients that fail SASL authentication to login, client will not be able to
-establish a session with server if this feature is enabled.
+  This feature overrules the **zookeeper.allowSaslFailedClients** option, so even if server is
+  configured to allow clients that fail SASL authentication to login, client will not be able to
+  establish a session with server if this feature is enabled.
 
 - _enforce.auth.enabled_ :
   (Java system property : **zookeeper.enforce.auth.enabled**)
@@ -1155,15 +1179,15 @@ establish a session with server if this feature is enabled.
   in such case, both Java and C client will close the session with server thereafter,
   without further attempts on retrying to reconnect.
 
-By default, this feature is disabled. Users who would like to opt-in can enable the feature
-by setting **enforce.auth.enabled** to **true**.
+  By default, this feature is disabled. Users who would like to opt-in can enable the feature
+  by setting **enforce.auth.enabled** to **true**.
 
-When **enforce.auth.enabled=true** and **enforce.auth.schemes=sasl** then
+  When **enforce.auth.enabled=true** and **enforce.auth.schemes=sasl** then
 
-<emphasis role="bold">zookeeper.allowSaslFailedClients</emphasis> configuration
-is overruled. So even if server is configured to allow clients that fail SASL
-authentication to login, client will not be able to establish a session with
-server if this feature is enabled with sasl as authentication scheme.
+  **zookeeper.allowSaslFailedClients** configuration
+  is overruled. So even if server is configured to allow clients that fail SASL
+  authentication to login, client will not be able to establish a session with
+  server if this feature is enabled with sasl as authentication scheme.
 
 - _enforce.auth.schemes_ :
   (Java system property : **zookeeper.enforce.auth.schemes**)
@@ -1178,12 +1202,17 @@ server if this feature is enabled with sasl as authentication scheme.
   Enables encrypted quorum communication. Default is `false`. When enabling this feature, please also consider enabling _leader.closeSocketAsync_
   and _learner.closeSocketAsync_ to avoid issues associated with the potentially long socket closing time when shutting down an SSL connection.
 
-- _ssl.keyStore.location and ssl.keyStore.password_ and _ssl.quorum.keyStore.location_ and _ssl.quorum.keyStore.password_ :
-  (Java system properties: **zookeeper.ssl.keyStore.location** and **zookeeper.ssl.keyStore.password** and **zookeeper.ssl.quorum.keyStore.location** and **zookeeper.ssl.quorum.keyStore.password**)
+- _ssl.keyStore.location_ and _ssl.keyStore.password_ and _ssl.quorum.keyStore.location_ and _ssl.quorum.keyStore.password_ :
+  (Java system properties: **zookeeper.ssl.keyStore.location** and **zookeeper.ssl.keyStore.password** and
+  **zookeeper.ssl.quorum.keyStore.location** and **zookeeper.ssl.quorum.keyStore.password**)
   **New in 3.5.5:**
   Specifies the file path to a Java keystore containing the local
-  credentials to be used for client and quorum TLS connections, and the
-  password to unlock the file.
+  credentials to be used for client-server and quorum TLS connections, and the
+  password to unlock the file. This keystore is used for both the server role
+  (accepting incoming connections) and the client role (initiating outgoing
+  connections). When separate `client.keyStore` properties are configured (see
+  below), this keystore is used only for the server role and the client role
+  uses the dedicated client keystore instead.
 
 - _ssl.keyStore.passwordPath_ and _ssl.quorum.keyStore.passwordPath_ :
   (Java system properties: **zookeeper.ssl.keyStore.passwordPath** and **zookeeper.ssl.quorum.keyStore.passwordPath**)
@@ -1194,17 +1223,46 @@ server if this feature is enabled with sasl as authentication scheme.
 - _ssl.keyStore.type_ and _ssl.quorum.keyStore.type_ :
   (Java system properties: **zookeeper.ssl.keyStore.type** and **zookeeper.ssl.quorum.keyStore.type**)
   **New in 3.5.5:**
-  Specifies the file format of client and quorum keystores. Values: JKS, PEM, PKCS12 or null (detect by filename).
+  Specifies the file format of client-server and quorum keystores. Values: JKS, PEM, PKCS12 or null (detect by filename).
   Default: null.
   **New in 3.5.10, 3.6.3, 3.7.0:**
   The format BCFKS was added.
+
+- _ssl.client.keyStore.location_ and _ssl.client.keyStore.password_ and _ssl.quorum.client.keyStore.location_ and _ssl.quorum.client.keyStore.password_ :
+  (Java system properties: **zookeeper.ssl.client.keyStore.location** and **zookeeper.ssl.client.keyStore.password** and
+  **zookeeper.ssl.quorum.client.keyStore.location** and **zookeeper.ssl.quorum.client.keyStore.password**)
+  **New in 3.10.0:**
+  Specifies the file path to a Java keystore containing the credentials to
+  be used when initiating outgoing connections (i.e. the client role in
+  client-server and quorum TLS connections), and the password to unlock the
+  file. This is only needed when using certificates with a single Extended Key
+  Usage (EKU): configure a `clientAuth`-only certificate here and a
+  `serverAuth`-only certificate in `ssl.keyStore.location`. When this property
+  is not set, the shared `ssl.keyStore.location` keystore is used for both
+  roles. See [Single EKU certificate support](#single-eku-certificate-support).
+
+- _ssl.client.keyStore.passwordPath_ and _ssl.quorum.client.keyStore.passwordPath_ :
+  (Java system properties: **zookeeper.ssl.client.keyStore.passwordPath** and **zookeeper.ssl.quorum.client.keyStore.passwordPath**)
+  **New in 3.10.0:**
+  Specifies the file path that contains the client keystore password. Reading the password from a file takes precedence over
+  the explicit password property. See [Single EKU certificate support](#single-eku-certificate-support).
+
+- _ssl.client.keyStore.type_ and _ssl.quorum.client.keyStore.type_ :
+  (Java system properties: **zookeeper.ssl.client.keyStore.type** and **zookeeper.ssl.quorum.client.keyStore.type**)
+  **New in 3.10.0:**
+  Specifies the file format of the client keystores. Values: JKS, PEM, PKCS12, BCFKS or null (detect by filename).
+  Default: null. See [Single EKU certificate support](#single-eku-certificate-support).
 
 - _ssl.trustStore.location_ and _ssl.trustStore.password_ and _ssl.quorum.trustStore.location_ and _ssl.quorum.trustStore.password_ :
   (Java system properties: **zookeeper.ssl.trustStore.location** and **zookeeper.ssl.trustStore.password** and **zookeeper.ssl.quorum.trustStore.location** and **zookeeper.ssl.quorum.trustStore.password**)
   **New in 3.5.5:**
   Specifies the file path to a Java truststore containing the remote
-  credentials to be used for client and quorum TLS connections, and the
-  password to unlock the file.
+  credentials to be used for client-server and quorum TLS connections, and the
+  password to unlock the file. This truststore is used for both the client
+  role (verifying servers) and the server role (verifying clients during
+  mTLS). When separate `server.trustStore` properties are configured (see
+  below), this truststore is used only for the client role and the server role
+  uses the dedicated server truststore instead.
 
 - _ssl.trustStore.passwordPath_ and _ssl.quorum.trustStore.passwordPath_ :
   (Java system properties: **zookeeper.ssl.trustStore.passwordPath** and **zookeeper.ssl.quorum.trustStore.passwordPath**)
@@ -1215,10 +1273,37 @@ server if this feature is enabled with sasl as authentication scheme.
 - _ssl.trustStore.type_ and _ssl.quorum.trustStore.type_ :
   (Java system properties: **zookeeper.ssl.trustStore.type** and **zookeeper.ssl.quorum.trustStore.type**)
   **New in 3.5.5:**
-  Specifies the file format of client and quorum trustStores. Values: JKS, PEM, PKCS12 or null (detect by filename).
+  Specifies the file format of client-server and quorum trustStores. Values: JKS, PEM, PKCS12 or null (detect by filename).
   Default: null.
   **New in 3.5.10, 3.6.3, 3.7.0:**
   The format BCFKS was added.
+
+- _ssl.server.trustStore.location_ and _ssl.server.trustStore.password_ and _ssl.quorum.server.trustStore.location_ and _ssl.quorum.server.trustStore.password_ :
+  (Java system properties: **zookeeper.ssl.server.trustStore.location** and **zookeeper.ssl.server.trustStore.password**
+  and **zookeeper.ssl.quorum.server.trustStore.location** and **zookeeper.ssl.quorum.server.trustStore.password**)
+  **New in 3.10.0:**
+  Specifies the file path to a Java truststore containing the credentials to
+  be used when accepting incoming connections (i.e. the server role in
+  client-server and quorum TLS connections), and the password to unlock the
+  file. This is only needed when using certificates with a single Extended Key
+  Usage (EKU): configure a truststore containing `serverAuth`-only CA
+  certificates here and a truststore containing `clientAuth`-only CA
+  certificates in `ssl.trustStore.location`. When this property is not set,
+  the shared `ssl.trustStore.location` truststore is used for both roles.
+  See [Single EKU certificate support](#single-eku-certificate-support).
+
+- _ssl.server.trustStore.passwordPath_ and _ssl.quorum.server.trustStore.passwordPath_ :
+  (Java system properties: **zookeeper.ssl.server.trustStore.passwordPath** and **zookeeper.ssl.quorum.server.trustStore.passwordPath**)
+  **New in 3.10.0:**
+  Specifies the file path that contains the server truststore password. Reading the password from a file takes precedence over
+  the explicit password property. See [Single EKU certificate support](#single-eku-certificate-support).
+
+- _ssl.server.trustStore.type_ and _ssl.quorum.server.trustStore.type_ :
+  (Java system properties: **zookeeper.ssl.server.trustStore.type** and **zookeeper.ssl.quorum.server.trustStore.type**)
+  **New in 3.10.0:**
+  Specifies the file format of the server truststores. Values: JKS, PEM, PKCS12, BCFKS or null (detect by filename).
+  Default: null.
+  See [Single EKU certificate support](#single-eku-certificate-support).
 
 - _ssl.protocol_ and _ssl.quorum.protocol_ :
   (Java system properties: **zookeeper.ssl.protocol** and **zookeeper.ssl.quorum.protocol**)
@@ -1350,6 +1435,14 @@ server if this feature is enabled with sasl as authentication scheme.
   It is essentially the quorum equivalent of the _zookeeper.sasl.client.canonicalize.hostname_ property for clients.
   The default value is **false** for backwards compatibility.
 
+- _kerberos.shutdownTimeoutMs_
+  (Java system property: **zookeeper.kerberos.shutdownTimeoutMs**)
+  **New in 3.10.0:**
+  The time in milliseconds ZooKeeper waits for the Kerberos TGT renewal thread to exit while shutting down.
+  If the thread is still alive after that, ZooKeeper logs a warning and completes the shutdown.
+  Set it to 0 to wait without a timeout, which is how ZooKeeper behaved before this setting existed.
+  Default: 5000
+
 - _multiAddress.enabled_ :
   (Java system property: **zookeeper.multiAddress.enabled**)
   **New in 3.6.0:**
@@ -1386,6 +1479,36 @@ server if this feature is enabled with sasl as authentication scheme.
     can be used.
 
   Default: **true** (3.9.0+), **false** (3.8.x)
+
+## Single EKU certificate support
+
+**New in 3.10.0.**
+When TLS is configured, by default, ZooKeeper uses a single keystore and a single truststore for
+both sides of every TLS connection. This works when each certificate carries
+both the `clientAuth` and `serverAuth` Extended Key Usage (EKU) extensions
+(or no EKU restriction at all).
+
+In order to support **single EKU** certificates: one certificate for the client role
+(`clientAuth` only) and a separate certificate for the server role
+(`serverAuth` only), ZooKeeper allows configuring dedicated stores for each role.
+
+**Client-server TLS** (`ssl.` prefix):
+
+| Role                                | KeyStore property              | TrustStore property              | Certificate EKU |
+| ----------------------------------- | ------------------------------ | -------------------------------- | --------------- |
+| **Server** (accepting connections)  | `ssl.keyStore.location`        | `ssl.server.trustStore.location` | `serverAuth`    |
+| **Client** (initiating connections) | `ssl.client.keyStore.location` | `ssl.trustStore.location`        | `clientAuth`    |
+
+**Quorum TLS** (`ssl.quorum.` prefix):
+
+| Role                                | KeyStore property                     | TrustStore property                     | Certificate EKU |
+| ----------------------------------- | ------------------------------------- | --------------------------------------- | --------------- |
+| **Server** (accepting connections)  | `ssl.quorum.keyStore.location`        | `ssl.quorum.server.trustStore.location` | `serverAuth`    |
+| **Client** (initiating connections) | `ssl.quorum.client.keyStore.location` | `ssl.quorum.trustStore.location`        | `clientAuth`    |
+
+When the dedicated `client.keyStore` or `server.trustStore` properties are
+not set, ZooKeeper falls back to the shared `keyStore` and `trustStore`
+for both roles, which is the pre-3.10.0 behavior.
 
 ## TLS Cipher Suites
 

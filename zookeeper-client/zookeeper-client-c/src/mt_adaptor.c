@@ -311,8 +311,18 @@ void adaptor_finish(zhandle_t *zh)
     if(!pthread_equal(adaptor_threads->io,pthread_self())){
         wakeup_io_thread(zh);
         pthread_join(adaptor_threads->io, 0);
-    }else
+    }else{
         pthread_detach(adaptor_threads->io);
+        /*
+         * When closing from the IO thread (e.g., within an auth callback),
+         * mark IO completion before waiting for the completion thread to
+         * prevent shutdown deadlocks. destroy() releases any completions
+         * queued afterwards. It does not deliver them.
+         */
+        pthread_mutex_lock(&zh->completions_to_process.lock);
+        adaptor_threads->io_exited = 1;
+        pthread_mutex_unlock(&zh->completions_to_process.lock);
+    }
     
     if(!pthread_equal(adaptor_threads->completion,pthread_self())){
         pthread_mutex_lock(&zh->completions_to_process.lock);
@@ -485,6 +495,11 @@ void *do_io(void *v)
         if(is_unrecoverable(zh))
             break;
     }
+    /* Signal the completion thread that the IO thread has finished enqueuing events. */
+    pthread_mutex_lock(&zh->completions_to_process.lock);
+    adaptor_threads->io_exited = 1;
+    pthread_cond_broadcast(&zh->completions_to_process.cond);
+    pthread_mutex_unlock(&zh->completions_to_process.lock);
     log_fn = LOGCALLBACK(zh);
     api_epilog(zh, 0);
     LOG_DEBUG(log_fn, "IO thread terminated");
@@ -498,16 +513,28 @@ void *do_completion(void *v)
 #endif
 {
     zhandle_t *zh = v;
+    struct adaptor_threads *adaptor_threads = zh->adaptor_priv;
     log_callback_fn fn;
     api_prolog(zh);
     notify_thread_ready(zh);
     LOG_DEBUG(LOGCALLBACK(zh), "started completion thread");
-    while(!zh->close_requested) {
+    /*
+     * Drain pending completions until close is requested and the IO thread
+     * has fully terminated, ensuring late completions are not abandoned
+     *(ZOOKEEPER-3868).
+     */
+    for (;;) {
+        int finished;
         pthread_mutex_lock(&zh->completions_to_process.lock);
-        while(!zh->completions_to_process.head && !zh->close_requested) {
+        while(!zh->completions_to_process.head &&
+              !(zh->close_requested && adaptor_threads->io_exited)) {
             pthread_cond_wait(&zh->completions_to_process.cond, &zh->completions_to_process.lock);
         }
+        finished = !zh->completions_to_process.head;
         pthread_mutex_unlock(&zh->completions_to_process.lock);
+        if (finished) {
+            break;
+        }
         process_completions(zh);
     }
     fn = LOGCALLBACK(zh);
@@ -535,14 +562,33 @@ int32_t fetch_and_add(volatile int32_t* operand, int incr)
 #endif
 }
 
-// make sure the static xid is initialized before any threads started
-__attribute__((constructor)) int32_t get_xid()
+static int32_t compare_and_swap(volatile int32_t* operand, int32_t expected,
+        int32_t desired)
 {
-    static int32_t xid = -1;
-    if (xid == -1) {
-        xid = time(0);
+#ifndef WIN32
+    return __sync_val_compare_and_swap(operand, expected, desired);
+#else
+    return InterlockedCompareExchange((volatile LONG*)operand, desired, expected);
+#endif
+}
+
+/* This function uses the same xid sequence as ClientCnxn.getXid in the Java
+ * client. Each handle has a counter that starts at 1. The counter wraps from
+ * INT32_MAX back to 1, so a request never uses a reserved control xid. A
+ * compare-and-swap loop lets many application threads share one handle. */
+int32_t get_xid(zhandle_t *zh)
+{
+    int32_t current;
+    if (zh == NULL) {
+        /* Most API calls get an xid before they check the handle. These
+         * calls reject a NULL handle, so this xid never goes to a server. */
+        return 0;
     }
-    return fetch_and_add(&xid,1);
+    do {
+        current = zh->xid;
+    } while (compare_and_swap(&zh->xid, current,
+                current == INT32_MAX ? 1 : current + 1) != current);
+    return current;
 }
 
 int lock_reconfig(struct _zhandle *zh)

@@ -51,6 +51,9 @@ struct buff_struct_2 {
 //              it needs a overhaul to work properly with both threaded and single
 //              threaded (ZOOKEEPER-2640)
 #ifdef THREADED
+// The client uses this internal function to map a server path to a client path.
+extern "C" char* sub_string(zhandle_t *zh, const char* server_path);
+
 // For testing LogMessage Callback functionality
 list<string> logMessages;
 void logMessageHandler(const char* message) {
@@ -225,7 +228,11 @@ class Zookeeper_simpleSystem : public CPPUNIT_NS::TestFixture
     CPPUNIT_TEST(testPing);
     CPPUNIT_TEST(testAcl);
     CPPUNIT_TEST(testChroot);
+    CPPUNIT_TEST(testChrootPathValidation);
+    CPPUNIT_TEST(testChrootGetConfig);
+    CPPUNIT_TEST(testChrootServerPathMapping);
     CPPUNIT_TEST(testAuth);
+    CPPUNIT_TEST(testCloseInAuthCompletion);
     CPPUNIT_TEST(testHangingClient);
     CPPUNIT_TEST(testWatcherAutoResetWithGlobal);
     CPPUNIT_TEST(testWatcherAutoResetWithLocal);
@@ -233,6 +240,7 @@ class Zookeeper_simpleSystem : public CPPUNIT_NS::TestFixture
     CPPUNIT_TEST(testLastZxid);
     CPPUNIT_TEST(testServersResolutionDelay);
     CPPUNIT_TEST(testRemoveWatchers);
+    CPPUNIT_TEST(testAsyncRemoveWatchers);
 #endif
     CPPUNIT_TEST_SUITE_END();
 
@@ -339,7 +347,12 @@ public:
         int zrc;
         struct String_vector str_vec = {0, NULL};
         zrc = zoo_wget_children(zzh, "/mytest", default_zoo_watcher, NULL, &str_vec);
-        CPPUNIT_ASSERT(zrc == ZOK || zrc == ZCLOSING);
+        // testHangingClient can close the handle while this watcher runs.
+        // A request queued before the close completes with ZCLOSING. A
+        // request made after the close starts is refused with
+        // ZINVALIDSTATE, which the API reports as ZMARSHALLINGERROR.
+        CPPUNIT_ASSERT(zrc == ZOK || zrc == ZCLOSING || zrc == ZMARSHALLINGERROR);
+        deallocate_String_vector(&str_vec);
     }
 
     /** ZOOKEEPER-1057 This checks that the client connects to the second server when the first is not reachable **/
@@ -376,10 +389,12 @@ public:
         CPPUNIT_ASSERT_EQUAL((int)ZOK, zrc);
         zrc = zoo_wget_children(zh, "/mytest", default_zoo_watcher, NULL, &str_vec);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, zrc);
+        deallocate_String_vector(&str_vec);
         zrc = zoo_create(zh, "/mytest/test1", buff, 10, &ZOO_OPEN_ACL_UNSAFE, 0, path, 512);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, zrc);
         zrc = zoo_wget_children(zh, "/mytest", default_zoo_watcher, NULL, &str_vec);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, zrc);
+        deallocate_String_vector(&str_vec);
         zrc = zoo_delete(zh, "/mytest/test1", -1);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, zrc);
         zookeeper_close(zh);
@@ -580,17 +595,36 @@ public:
         count--;
     }
 
+    static volatile int voidRc;
+    static volatile int voidExpected;
+
+    // zoo_add_auth() queues the auth packet but does not wake the IO
+    // thread. The packet goes out with the next ping, which can be up to
+    // recv_timeout/3 later (3.3 s for the 10 s sessions in these tests).
+    // Poll at a short interval against an exact deadline, and check the
+    // result here, on the test thread.
     static void waitForVoidCompletion(int seconds) {
-        time_t expires = time(0) + seconds;
-        while(count == 0 && time(0) < expires) {
-            sleep(1);
+        struct timeval now, deadline;
+        gettimeofday(&deadline, 0);
+        deadline.tv_sec += seconds;
+        while (count == 0) {
+            gettimeofday(&now, 0);
+            if (!timercmp(&now, &deadline, <))
+                break;
+            millisleep(10);
         }
+        if (count > 0)
+            CPPUNIT_ASSERT_EQUAL((int)voidExpected, (int)voidRc);
         count--;
     }
 
+    // This completion can run on the completion thread, or on the thread
+    // that calls zookeeper_close() (with ZCLOSING). A failed assertion
+    // there terminates the process and hides the cause, so record the
+    // result and let waitForVoidCompletion() check it.
     static void voidCompletion(int rc, const void *data) {
-        int tmp = (int) (long) data;
-        CPPUNIT_ASSERT_EQUAL(tmp, rc);
+        voidExpected = (int) (long) data;
+        voidRc = rc;
         count++;
     }
 
@@ -649,6 +683,8 @@ public:
         b = (struct buff_struct_2 *) oa->priv;
         ia = create_buffer_iarchive(b->buffer, b->len);
         rc = ia->deserialize_String(ia, "string", &val_str);
+        close_buffer_iarchive(&ia);
+        close_buffer_oarchive(&oa, 1);
         CPPUNIT_ASSERT_EQUAL(-EINVAL, rc);
     }
         
@@ -664,15 +700,59 @@ public:
         rc = zoo_get_acl(zk, "/acl", &aclvec, &stat  );
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
         bool cmp = compareAcl(ZOO_OPEN_ACL_UNSAFE, aclvec);
+        deallocate_ACL_vector(&aclvec);
         CPPUNIT_ASSERT_EQUAL(true, cmp);
         rc = zoo_set_acl(zk, "/acl", -1, &ZOO_READ_ACL_UNSAFE);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
         rc = zoo_get_acl(zk, "/acl", &aclvec, &stat);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
         cmp = compareAcl(ZOO_READ_ACL_UNSAFE, aclvec);
+        deallocate_ACL_vector(&aclvec);
         CPPUNIT_ASSERT_EQUAL(true, cmp);
     }
 
+
+    struct CloseInAuthCtx {
+        zhandle_t *zh;
+        volatile int rc;
+        volatile int closed;
+    };
+
+    // Completion callback running on the IO thread that initiates handle closure.
+    static void closeInAuthCompletion(int rc, const void *data) {
+        CloseInAuthCtx *actx = (CloseInAuthCtx *)data;
+        actx->rc = rc;
+        zookeeper_close(actx->zh);
+        actx->closed = 1;
+    }
+
+    // Verify closing a handle directly from an IO thread callback terminates
+    // cleanly without deadlocking the completion thread join (ZOOKEEPER-5103).
+    void testCloseInAuthCompletion() {
+        // The IO thread continues after the callback closes the handle.
+        // It can send a session event to the watcher context after this
+        // test returns. Thus the context must not be on the stack.
+        static watchctx_t ctx;
+        CloseInAuthCtx actx;
+        ctx.connected = false;
+        zhandle_t *zk = createClient(&ctx);
+        CPPUNIT_ASSERT(zk);
+        // Transfer handle ownership to callback; prevent watchctx_t
+        // destructor from double closing.
+        ctx.zh = 0;
+        actx.zh = zk;
+        actx.rc = ZOK;
+        actx.closed = 0;
+        // Trigger authentication failure callback with an unrecognized scheme.
+        int rc = zoo_add_auth(zk, "nosuchscheme", "x", 1,
+                              closeInAuthCompletion, &actx);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+        for (int i = 0; i < 100 && !actx.closed; i++) {
+            usleep(100 * 1000);
+        }
+        CPPUNIT_ASSERT(actx.closed);
+        CPPUNIT_ASSERT_EQUAL((int)ZAUTHFAILED, (int)actx.rc);
+    }
 
     void testAuth() {
         int rc;
@@ -691,7 +771,7 @@ public:
         rc = zoo_add_auth(zk, "digest", "pat:passwd", 10, voidCompletion,
                           (void*)ZOK);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
-        waitForVoidCompletion(3);
+        waitForVoidCompletion(10);
         CPPUNIT_ASSERT(count == 0);
 
         rc = zoo_create(zk, "/tauth1", "", 0, &ZOO_CREATOR_ALL_ACL, 0, 0, 0);
@@ -702,12 +782,12 @@ public:
             zk = createClient(&ctx4);
             rc = zoo_add_auth(zk, "digest", "", 0, voidCompletion, (void*)ZOK);
             CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
-            waitForVoidCompletion(3);
+            waitForVoidCompletion(10);
             CPPUNIT_ASSERT(count == 0);
 
             rc = zoo_add_auth(zk, "digest", "", 0, voidCompletion, (void*)ZOK);
             CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
-            waitForVoidCompletion(3);
+            waitForVoidCompletion(10);
             CPPUNIT_ASSERT(count == 0);
         }
 
@@ -717,7 +797,7 @@ public:
         rc = zoo_add_auth(zk, "digest", "pat:passwd2", 11, voidCompletion,
                           (void*)ZOK);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
-        waitForVoidCompletion(3);
+        waitForVoidCompletion(10);
         CPPUNIT_ASSERT(count == 0);
 
         char buf[1024];
@@ -732,16 +812,16 @@ public:
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
         rc = zoo_get(zk, "/tauth1", 0, buf, &blen, &stat);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
-        waitForVoidCompletion(3);
+        waitForVoidCompletion(10);
         CPPUNIT_ASSERT(count == 0);
         //create a new client
         zk = createClient(&ctx3);
         rc = zoo_add_auth(zk, "digest", "pat:passwd", 10, voidCompletion, (void*) ZOK);
-        waitForVoidCompletion(3);
+        waitForVoidCompletion(10);
         CPPUNIT_ASSERT(count == 0);
         rc = zoo_add_auth(zk, "ip", "none", 4, voidCompletion, (void*)ZOK);
         //make the server forget the auths
-        waitForVoidCompletion(3);
+        waitForVoidCompletion(10);
         CPPUNIT_ASSERT(count == 0);
 
         stopServer();
@@ -757,6 +837,7 @@ public:
         // check if the acl has all the perms
         CPPUNIT_ASSERT_EQUAL((int)1, (int)nodeAcl.count);
         acl_val = *(nodeAcl.data);
+        deallocate_ACL_vector(&nodeAcl);
         CPPUNIT_ASSERT_EQUAL((int) acl_val.perms, ZOO_PERM_ALL);
         // verify on root node
         rc = zoo_set_acl(zk, "/", -1, &ZOO_CREATOR_ALL_ACL);
@@ -770,9 +851,8 @@ public:
         zhandle_t *zk_auth = zookeeper_init(hostPorts, NULL, 10000, 0, NULL, 0);
         rc = zoo_add_auth(zk_auth, "digest", "pat:passwd", 10, voidCompletion, (void*)ZOK);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
-        sleep(2);
-        CPPUNIT_ASSERT(count == 1);
-        count  = 0;
+        waitForVoidCompletion(10);
+        CPPUNIT_ASSERT(count == 0);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, zookeeper_close(zk_auth));
 
         struct sockaddr addr;
@@ -870,6 +950,7 @@ public:
 
         rc = zoo_get_children2(zk, "/parent", 0, &strings, &stat_a);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+        deallocate_String_vector(&strings);
 
         rc = zoo_exists(zk, "/parent", 0, &stat_b);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
@@ -899,18 +980,18 @@ public:
     }
 
     void testSSL() {
-        CPPUNIT_ASSERT_EQUAL((int) ZOK, checkSSL("/ssl", "/tmp/certs/server.crt,/tmp/certs/client.crt,/tmp/certs/clientkey.pem,password"));
+        CPPUNIT_ASSERT_EQUAL((int) ZOK, checkSSL("/ssl", "/tmp/certs/root.crt,/tmp/certs/client.crt,/tmp/certs/clientkey.pem,password"));
     }
 
     void testSSLNoClientCert() {
-        CPPUNIT_ASSERT(ZOK != checkSSL("/ssl-no-client-cert", "/tmp/certs/server.crt"));
+        CPPUNIT_ASSERT(ZOK != checkSSL("/ssl-no-client-cert", "/tmp/certs/root.crt"));
     }
 
     void testSSLServerOnly() {
         stopServer();
         startServer("CLIENT_AUTH=none");
 
-        CPPUNIT_ASSERT_EQUAL((int) ZOK, checkSSL("/ssl-server-only", "/tmp/certs/server.crt"));
+        CPPUNIT_ASSERT_EQUAL((int) ZOK, checkSSL("/ssl-server-only", "/tmp/certs/root.crt"));
     }
 #endif
 
@@ -1086,12 +1167,14 @@ public:
         CPPUNIT_ASSERT_EQUAL((int)1, (int)children.count);
         //check if te child if chroot
         CPPUNIT_ASSERT(strcmp((retStr+1), children.data[0]) == 0);
+        deallocate_String_vector(&children);
         // check for get/set acl
         struct ACL_vector acl;
         rc = zoo_get_acl(zk_ch, "/", &acl, &stat);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
         CPPUNIT_ASSERT_EQUAL((int)1, (int)acl.count);
         CPPUNIT_ASSERT_EQUAL((int)ZOO_PERM_ALL, (int)acl.data->perms);
+        deallocate_ACL_vector(&acl);
         // set acl
         rc = zoo_set_acl(zk_ch, "/chroot", -1,  &ZOO_READ_ACL_UNSAFE);
         CPPUNIT_ASSERT_EQUAL((int) ZOK, rc);
@@ -1101,6 +1184,7 @@ public:
         //add wget children test
         rc = zoo_wget_children(zk_ch, "/", watcher_chroot_fn, (char*) root, &children);
         CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+        deallocate_String_vector(&children);
 
         //now create a node
         rc = zoo_create(zk_ch, "/child2", "",0, &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0);
@@ -1126,6 +1210,196 @@ public:
                          create_completion_fn, path2282);
         waitForCreateCompletion(3);
         CPPUNIT_ASSERT(count == 0);
+    }
+
+    // A handle with a chroot and a handle with no chroot reject the same
+    // invalid client paths. Invalid paths do not reach nodes outside the
+    // chroot.
+    void testChrootPathValidation() {
+        watchctx_t ctx, ctx_ch;
+        struct Stat stat;
+        struct String_vector children;
+        char buf[64];
+        int len;
+        zhandle_t *zk = createClient(&ctx);
+        CPPUNIT_ASSERT(zk);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_create(zk, "/tenant", "", 0,
+                &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0));
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_create(zk, "/tenant2", "", 0,
+                &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0));
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_create(zk, "/tenantx", "", 0,
+                &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0));
+        zhandle_t *zk_ch = createchClient(&ctx_ch, "127.0.0.1:22181/tenant");
+        CPPUNIT_ASSERT(zk_ch);
+
+        const char *bad[] = { NULL, "", "x", "2", "2/x", "x/y" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            const char *path = bad[i];
+            zhandle_t *handles[] = { zk, zk_ch };
+            int multi_rc[2];
+            for (size_t j = 0; j < 2; j++) {
+                zhandle_t *zh = handles[j];
+                verifyCreateFails(path, zh);
+                verifyCreateFailsSeq(path, zh);
+                CPPUNIT_ASSERT_EQUAL((int)ZBADARGUMENTS,
+                        zoo_exists(zh, path, 0, &stat));
+                len = sizeof(buf);
+                CPPUNIT_ASSERT_EQUAL((int)ZBADARGUMENTS,
+                        zoo_get(zh, path, 0, buf, &len, &stat));
+                CPPUNIT_ASSERT_EQUAL((int)ZBADARGUMENTS,
+                        zoo_set(zh, path, "x", 1, -1));
+                CPPUNIT_ASSERT_EQUAL((int)ZBADARGUMENTS,
+                        zoo_delete(zh, path, -1));
+                CPPUNIT_ASSERT_EQUAL((int)ZBADARGUMENTS,
+                        zoo_get_children(zh, path, 0, &children));
+                CPPUNIT_ASSERT_EQUAL((int)ZBADARGUMENTS,
+                        zoo_remove_all_watches(zh, path, ZWATCHTYPE_ANY, 1));
+                zoo_op_t op;
+                zoo_op_result_t result;
+                zoo_delete_op_init(&op, path, -1);
+                multi_rc[j] = zoo_multi(zh, 1, &op, &result);
+            }
+            // zoo_multi reports a sub-request error as ZMARSHALLINGERROR.
+            // The two handles give the same error.
+            CPPUNIT_ASSERT(multi_rc[0] != ZOK);
+            CPPUNIT_ASSERT_EQUAL(multi_rc[0], multi_rc[1]);
+        }
+
+        // Invalid paths did not change the chroot node or its sibling nodes.
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_exists(zk, "/tenant", 0, &stat));
+        CPPUNIT_ASSERT_EQUAL(0, stat.version);
+        CPPUNIT_ASSERT_EQUAL(0, stat.numChildren);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_exists(zk, "/tenant2", 0, &stat));
+        CPPUNIT_ASSERT_EQUAL(0, stat.numChildren);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_exists(zk, "/tenantx", 0, &stat));
+        CPPUNIT_ASSERT_EQUAL(0, stat.version);
+
+        // A sequential create of the client root makes a child of the chroot
+        // node. A sequential create of "/" on a handle with no chroot has
+        // the same result at the cluster root.
+        char path_buffer[64];
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_create(zk_ch, "/", "", 0,
+                &ZOO_OPEN_ACL_UNSAFE, ZOO_SEQUENCE, path_buffer,
+                sizeof(path_buffer)));
+        CPPUNIT_ASSERT_EQUAL((size_t)11, strlen(path_buffer));
+        CPPUNIT_ASSERT_EQUAL('/', path_buffer[0]);
+        string server_path = string("/tenant") + path_buffer;
+        CPPUNIT_ASSERT_EQUAL((int)ZOK,
+                zoo_exists(zk, server_path.c_str(), 0, &stat));
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_get_children(zk, "/", 0, &children));
+        for (int i = 0; i < children.count; i++) {
+            CPPUNIT_ASSERT(strncmp(children.data[i], "tenant0", 7) != 0);
+        }
+        deallocate_String_vector(&children);
+
+        // Other operations on the client root use the chroot node.
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_exists(zk_ch, "/", 0, &stat));
+        CPPUNIT_ASSERT_EQUAL(1, stat.numChildren);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_get_children(zk_ch, "/", 0, &children));
+        CPPUNIT_ASSERT_EQUAL(1, (int)children.count);
+        CPPUNIT_ASSERT_EQUAL(string(path_buffer + 1), string(children.data[0]));
+        deallocate_String_vector(&children);
+    }
+
+    // Result of one asynchronous configuration read.
+    struct ConfigResult {
+        ConfigResult(): rc(ZAPIERROR), mzxid(0) {}
+        int rc;
+        string value;
+        int64_t mzxid;
+    };
+
+    static void configCompletion(int rc, const char *value, int value_len,
+            const struct Stat *stat, const void *data) {
+        ConfigResult *res = (ConfigResult *)data;
+        res->rc = rc;
+        if (rc == ZOK) {
+            if (value != NULL && value_len > 0) {
+                res->value.assign(value, value_len);
+            }
+            res->mzxid = stat->mzxid;
+        }
+        count++;
+    }
+
+    // Cluster configuration is not in the chroot namespace. Synchronous and
+    // asynchronous reads get the same node as a handle with no chroot.
+    void testChrootGetConfig() {
+        watchctx_t ctx, ctx_ch;
+        char buf[1024], buf_ch[1024];
+        int len = sizeof(buf);
+        int len_ch = sizeof(buf_ch);
+        struct Stat stat, stat_ch;
+        zhandle_t *zk = createClient(&ctx);
+        CPPUNIT_ASSERT(zk);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_create(zk, "/cfgchroot", "", 0,
+                &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0));
+        zhandle_t *zk_ch = createchClient(&ctx_ch, "127.0.0.1:22181/cfgchroot");
+        CPPUNIT_ASSERT(zk_ch);
+
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_getconfig(zk, 0, buf, &len, &stat));
+        CPPUNIT_ASSERT_EQUAL((int)ZOK,
+                zoo_getconfig(zk_ch, 0, buf_ch, &len_ch, &stat_ch));
+        CPPUNIT_ASSERT_EQUAL(len, len_ch);
+        CPPUNIT_ASSERT(len <= 0 || memcmp(buf, buf_ch, len) == 0);
+        CPPUNIT_ASSERT_EQUAL(stat.czxid, stat_ch.czxid);
+        CPPUNIT_ASSERT_EQUAL(stat.mzxid, stat_ch.mzxid);
+
+        len_ch = sizeof(buf_ch);
+        memset(&stat_ch, 0, sizeof(stat_ch));
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, zoo_wgetconfig(zk_ch, watcher, &ctx_ch,
+                buf_ch, &len_ch, &stat_ch));
+        CPPUNIT_ASSERT_EQUAL(len, len_ch);
+        CPPUNIT_ASSERT_EQUAL(stat.mzxid, stat_ch.mzxid);
+
+        ConfigResult res;
+        count = 0;
+        CPPUNIT_ASSERT_EQUAL((int)ZOK,
+                zoo_agetconfig(zk_ch, 0, configCompletion, &res));
+        waitForCreateCompletion(10);
+        CPPUNIT_ASSERT_EQUAL((int)ZOK, res.rc);
+        CPPUNIT_ASSERT_EQUAL(string(buf, len > 0 ? len : 0), res.value);
+        CPPUNIT_ASSERT_EQUAL(stat.mzxid, res.mzxid);
+    }
+
+    static bool hasChrootPathError() {
+        for (list<string>::iterator it = logMessages.begin();
+                it != logMessages.end(); ++it) {
+            if (it->find("does not include chroot path") != string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The chroot prefix of a server path ends at a path-component boundary.
+    // Cluster configuration that is not in the chroot does not cause an
+    // error.
+    void testChrootServerPathMapping() {
+        watchctx_t ctx;
+        logMessages.clear();
+        zhandle_t *zh = zookeeper_init2("127.0.0.1:22181/zoo", watcher, 10000,
+                0, &ctx, 0, logMessageHandler);
+        CPPUNIT_ASSERT(zh);
+        ctx.zh = zh;
+
+        char *client_path = sub_string(zh, "/zoo");
+        CPPUNIT_ASSERT_EQUAL(string("/"), string(client_path));
+        free(client_path);
+        client_path = sub_string(zh, "/zoo/a/b");
+        CPPUNIT_ASSERT_EQUAL(string("/a/b"), string(client_path));
+        free(client_path);
+        CPPUNIT_ASSERT(!hasChrootPathError());
+
+        const char *config_path = ZOO_CONFIG_NODE;
+        CPPUNIT_ASSERT(sub_string(zh, config_path) == config_path);
+        CPPUNIT_ASSERT(!hasChrootPathError());
+
+        const char *sibling_path = "/zoo2/a";
+        CPPUNIT_ASSERT(sub_string(zh, sibling_path) == sibling_path);
+        CPPUNIT_ASSERT(hasChrootPathError());
+
+        CPPUNIT_ASSERT(sub_string(zh, NULL) == NULL);
     }
 
     // Test creating normal handle via zookeeper_init then explicitly setting callback
@@ -1554,6 +1828,7 @@ public:
       rc = zoo_wget_children(zk, path, watcher_rw, NULL,
                              &str_vec);
       CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      deallocate_String_vector(&str_vec);
       rc = zoo_remove_watches(zk, path, ZWATCHTYPE_CHILD,
                                watcher_rw, NULL, 0);
       CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
@@ -1598,10 +1873,106 @@ public:
       rc = zoo_remove_watches(zk, "/something2", ZWATCHTYPE_DATA,
                                           watcher_rw, ctx2, 1);
       CPPUNIT_ASSERT_EQUAL((int)ZOK,rc);
+
+      /* later tests in this suite need a running server */
+      startServer();
+    }
+
+    static volatile int localRemoveCompletions;
+
+    static void localRemoveCompletion(int rc, const void *data) {
+        localRemoveCompletions++;
+    }
+
+    // The async removal calls take the completion as a plain function
+    // pointer. A local removal must not call the completion or touch the
+    // caller's data. The guard buffer is larger than a sync completion, so
+    // a write of mutex state into it changes its bytes.
+    void testAsyncRemoveWatchers() {
+      const char *path = "/asyncRemove";
+      char buf[1024];
+      int blen = sizeof(buf);
+      unsigned char guard[512];
+      unsigned char expected[sizeof(guard)];
+      struct String_vector str_vec = {0, NULL};
+      int rc;
+      watchctx_t ctx;
+      zhandle_t *zk;
+
+      memset(guard, 0xA5, sizeof(guard));
+      memcpy(expected, guard, sizeof(guard));
+      localRemoveCompletions = 0;
+
+      zk = createClient(&ctx);
+      CPPUNIT_ASSERT(zk);
+      rc = zoo_create(zk, path, "", 0, &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+
+      /* local removal of one watcher */
+      count = 0;
+      rc = zoo_wget(zk, path, watcher_rw, NULL, buf, &blen, NULL);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      rc = zoo_aremove_watches(zk, path, ZWATCHTYPE_DATA, watcher_rw, NULL,
+                               1, localRemoveCompletion, guard);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      CPPUNIT_ASSERT(memcmp(guard, expected, sizeof(guard)) == 0);
+      rc = zoo_remove_watches(zk, path, ZWATCHTYPE_DATA, watcher_rw, NULL, 1);
+      CPPUNIT_ASSERT_EQUAL((int)ZNOWATCHER, rc);
+
+      /* local removal of all watchers */
+      rc = zoo_wget(zk, path, watcher_rw, NULL, buf, &blen, NULL);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      rc = zoo_wget_children(zk, path, watcher_rw2, NULL, &str_vec);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      deallocate_String_vector(&str_vec);
+      rc = zoo_aremove_all_watches(zk, path, ZWATCHTYPE_ANY, 1,
+                                   localRemoveCompletion, guard);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      CPPUNIT_ASSERT(memcmp(guard, expected, sizeof(guard)) == 0);
+      rc = zoo_remove_all_watches(zk, path, ZWATCHTYPE_ANY, 1);
+      CPPUNIT_ASSERT_EQUAL((int)ZNOWATCHER, rc);
+
+      /* the removed watchers do not fire */
+      rc = zoo_set(zk, path, "nowatch", 7, -1);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      rc = zoo_create(zk, "/asyncRemove/child", "", 0,
+                      &ZOO_OPEN_ACL_UNSAFE, 0, 0, 0);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      millisleep(500);
+      CPPUNIT_ASSERT_EQUAL(0, (int)count);
+      CPPUNIT_ASSERT_EQUAL(0, (int)localRemoveCompletions);
+
+      /* a server removal calls the completion with the caller's data */
+      rc = zoo_wget(zk, path, watcher_rw, NULL, buf, &blen, NULL);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      rc = zoo_aremove_watches(zk, path, ZWATCHTYPE_DATA, watcher_rw, NULL,
+                               0, voidCompletion, (void*)ZOK);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      waitForVoidCompletion(10);
+      CPPUNIT_ASSERT_EQUAL(0, (int)count);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, (int)voidRc);
+
+      rc = zoo_wget(zk, path, watcher_rw, NULL, buf, &blen, NULL);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      rc = zoo_aremove_all_watches(zk, path, ZWATCHTYPE_ANY, 0,
+                                   voidCompletion, (void*)ZOK);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, rc);
+      waitForVoidCompletion(10);
+      CPPUNIT_ASSERT_EQUAL(0, (int)count);
+      CPPUNIT_ASSERT_EQUAL((int)ZOK, (int)voidRc);
+      rc = zoo_remove_all_watches(zk, path, ZWATCHTYPE_ANY, 1);
+      CPPUNIT_ASSERT_EQUAL((int)ZNOWATCHER, rc);
+      rc = zoo_remove_all_watches(zk, path, ZWATCHTYPE_ANY, 0);
+      CPPUNIT_ASSERT_EQUAL((int)ZNOWATCHER, rc);
+
+      zookeeper_close(zk);
     }
 };
 
 volatile int Zookeeper_simpleSystem::count;
+volatile int Zookeeper_simpleSystem::voidRc;
+volatile int Zookeeper_simpleSystem::voidExpected;
+volatile int Zookeeper_simpleSystem::localRemoveCompletions;
 zhandle_t *Zookeeper_simpleSystem::async_zk;
 const char Zookeeper_simpleSystem::hostPorts[] = "127.0.0.1:22181";
 CPPUNIT_TEST_SUITE_REGISTRATION(Zookeeper_simpleSystem);

@@ -252,6 +252,7 @@ static const char* format_endpoint_info(const struct sockaddr_storage* ep);
 /* deserialize forward declarations */
 static void deserialize_response(zhandle_t *zh, int type, int xid, int failed, int rc, completion_list_t *cptr, struct iarchive *ia);
 static int deserialize_multi(zhandle_t *zh, int xid, completion_list_t *cptr, struct iarchive *ia);
+static void cleanup_failed_multi(zhandle_t *zh, int xid, int rc, completion_list_t *cptr);
 
 /* completion routine forward declarations */
 static int add_completion(zhandle_t *zh, int xid, int completion_type,
@@ -275,6 +276,7 @@ static completion_list_t* do_create_completion_entry(zhandle_t *zh,
         watcher_registration_t* wo, completion_head_t *clist,
         watcher_deregistration_t* wdo);
 static void destroy_completion_entry(completion_list_t* c);
+completion_list_t *dequeue_completion(completion_head_t *list);
 static void queue_completion_nolock(completion_head_t *list, completion_list_t *c,
         int add_to_front);
 static void queue_completion(completion_head_t *list, completion_list_t *c,
@@ -296,7 +298,7 @@ static int init_ssl_for_socket(zsock_t *fd, zhandle_t *zh, int fail_on_error);
 static int aremove_watches(
     zhandle_t *zh, const char *path, ZooWatcherType wtype,
     watcher_fn watcher, void *watcherCtx, int local,
-    void_completion_t *completion, const void *data, int all);
+    void_completion_t completion, const void *data, int all);
 
 #ifdef THREADED
 static void process_sync_completion(zhandle_t *zh,
@@ -360,7 +362,7 @@ static int is_sasl_auth_in_progress(zhandle_t* zh)
  * Extract the type field (ZOO_*_OP) of a serialized RequestHeader.
  *
  * (This is not the most efficient way of fetching 4 bytes, but it is
- * currently only used during SASL negotiation.)
+ * only used during SASL negotiation and session establishment.)
  *
  * \param buffer the buffer to extract the request type from.  Must
  *   start with a serialized RequestHeader;
@@ -501,18 +503,6 @@ int zoo_recv_timeout(zhandle_t *zh)
 
 /** these functions are thread unsafe, so make sure that
     zoo_lock_auth is called before you access them **/
-static auth_info* get_last_auth(auth_list_head_t *auth_list) {
-    auth_info *element;
-    element = auth_list->auth;
-    if (element == NULL) {
-        return NULL;
-    }
-    while (element->next != NULL) {
-        element = element->next;
-    }
-    return element;
-}
-
 static void free_auth_completion(auth_completion_list_t *a_list) {
     auth_completion_list_t *tmp, *ftmp;
     if (a_list == NULL) {
@@ -555,12 +545,22 @@ static void add_auth_completion(auth_completion_list_t* a_list, void_completion_
     return;
 }
 
+/*
+ * Collect completions that still wait for an auth result. Then clear the
+ * pending FIFO. The caller has dropped the connection that carried those
+ * frames.
+ */
 static void get_auth_completions(auth_list_head_t *auth_list, auth_completion_list_t *a_list) {
+    auth_request_t *req;
     auth_info *element;
-    element = auth_list->auth;
-    if (element == NULL) {
-        return;
+    while ((req = auth_list->pending) != NULL) {
+        auth_list->pending = req->next;
+        if (req->completion) {
+            add_auth_completion(a_list, &req->completion, req->data);
+        }
+        free(req);
     }
+    element = auth_list->auth;
     while (element) {
         if (element->completion) {
             add_auth_completion(a_list, &element->completion, element->data);
@@ -589,24 +589,17 @@ static void add_last_auth(auth_list_head_t *auth_list, auth_info *add_el) {
 static void init_auth_info(auth_list_head_t *auth_list)
 {
     auth_list->auth = NULL;
-}
-
-static void mark_active_auth(zhandle_t *zh) {
-    auth_list_head_t auth_h = zh->auth_h;
-    auth_info *element;
-    if (auth_h.auth == NULL) {
-        return;
-    }
-    element = auth_h.auth;
-    while (element != NULL) {
-        element->state = 1;
-        element = element->next;
-    }
+    auth_list->pending = NULL;
 }
 
 static void free_auth_info(auth_list_head_t *auth_list)
 {
     auth_info *auth = auth_list->auth;
+    auth_request_t *req;
+    while ((req = auth_list->pending) != NULL) {
+        auth_list->pending = req->next;
+        free(req);
+    }
     while (auth != NULL) {
         auth_info* old_auth = NULL;
         if(auth->scheme!=NULL)
@@ -648,6 +641,14 @@ void close_zsock(zsock_t *fd)
 {
     if (fd->sock != -1) {
 #ifdef HAVE_OPENSSL_H
+        /*
+         * Release the SSL_CTX only together with its SSL object. A context
+         * without an SSL object exists only while init_ssl_for_socket()
+         * configures it on the IO thread. That function releases it on
+         * every failure path (ZOOKEEPER-5004). An application thread can
+         * call this function (for example through zoo_set_servers()), and
+         * a release here could free the context during its configuration.
+         */
         if (fd->ssl_sock) {
             SSL_free(fd->ssl_sock);
             fd->ssl_sock = NULL;
@@ -671,8 +672,37 @@ static void destroy(zhandle_t *zh)
     }
     /* call any outstanding completions with a special error code */
     cleanup_bufs(zh,1,ZCLOSING);
-    if (process_async(zh->outstanding_sync)) {
+    /*
+     * Drain remaining completions upon handle destruction. When closing
+     * from the IO thread, completions may be enqueued after the completion
+     * thread has exited. Checking head first avoids acquiring uninitialized
+     * mutexes if initialization aborted early.
+     */
+    if (zh->completions_to_process.head) {
+#ifdef THREADED
+        /*
+         * zookeeper_close() can return to the caller before this point.
+         * The caller can then free its contexts. Thus, do not call user
+         * callbacks here. Only release the entries.
+         *
+         * No entry in this queue belongs to a synchronous call, so this
+         * loop does not need notify_sync_completion(). The IO thread
+         * completes synchronous calls itself, and free_completions()
+         * (also through cleanup_bufs() above) wakes the threads that
+         * still wait. A synchronous call that runs at the same time as
+         * zookeeper_close() is undefined behaviour.
+         */
+        completion_list_t *cptr;
+        while ((cptr = dequeue_completion(&zh->completions_to_process)) != 0) {
+            if (cptr->xid == WATCHER_EVENT_XID) {
+                free_watcher_object_list(cptr->c.watcher_result);
+                cptr->c.watcher_result = 0;
+            }
+            destroy_completion_entry(cptr);
+        }
+#else
         process_completions(zh);
+#endif
     }
     if (zh->hostname != 0) {
         free(zh->hostname);
@@ -959,6 +989,7 @@ static int resolve_hosts(const zhandle_t *zh, const char *hosts_in, addrvec_t *a
                 rc = addrvec_grow_default(avec);
                 if (rc != 0) {
                     LOG_ERROR(LOGCALLBACK(zh), "out of memory");
+                    freeaddrinfo(res0);
                     errno=ENOMEM;
                     rc=ZSYSTEMERROR;
                     goto fail;
@@ -1312,13 +1343,19 @@ static zhandle_t *zookeeper_init_internal(const char *host, watcher_fn watcher,
 {
     int errnosave = 0;
     zhandle_t *zh = NULL;
-    char *index_chroot = NULL;
+    const char *index_chroot = NULL;
+
+    /*
+     * Transfer certstr ownership to handle on success (released by destroy()),
+     * or reclaim locally on initialization failure.
+     */
 
     // Create our handle
     zh = calloc(1, sizeof(*zh));
     if (!zh) {
-        return 0;
+        goto nomem;
     }
+    zh->xid = 1;
 
     // Set log callback before calling into log_env
     zh->log_callback = log_callback;
@@ -1328,16 +1365,22 @@ static zhandle_t *zookeeper_init_internal(const char *host, watcher_fn watcher,
     }
 
     zh->fd = calloc(1, sizeof(zsock_t));
+    if (!zh->fd) {
+        goto nomem;
+    }
     zh->fd->sock = -1;
     if (cert) {
         zh->fd->cert = calloc(1, sizeof(zcert_t));
+        if (!zh->fd->cert) {
+            goto nomem;
+        }
         memcpy(zh->fd->cert, cert, sizeof(zcert_t));
     }
 
 #ifdef _WIN32
     if (Win32WSAStartup()){
         LOG_ERROR(LOGCALLBACK(zh), "Error initializing ws2_32.dll");
-        return 0;
+        goto abort;
     }
 #endif
     LOG_INFO(LOGCALLBACK(zh), "Initiating client connection, host=%s sessionTimeout=%d watcher=%p"
@@ -1441,6 +1484,17 @@ abort:
     free(zh);
     errno=errnosave;
     return 0;
+nomem:
+    /* Clean up partial allocations prior to complete handle initialization. */
+    if (cert) {
+        free(cert->certstr);
+    }
+    if (zh) {
+        free(zh->fd);
+        free(zh);
+    }
+    errno=ENOMEM;
+    return 0;
 }
 
 zhandle_t *zookeeper_init(const char *host, watcher_fn watcher,
@@ -1462,6 +1516,10 @@ zhandle_t *zookeeper_init_ssl(const char *host, const char *cert, watcher_fn wat
 {
     zcert_t zcert;
     zcert.certstr = strdup(cert);
+    if (!zcert.certstr) {
+        errno = ENOMEM;
+        return 0;
+    }
     zcert.ca = strtok(zcert.certstr, ",");
     zcert.cert = strtok(NULL, ",");
     zcert.key = strtok(NULL, ",");
@@ -1640,42 +1698,84 @@ void free_duplicate_path(const char *free_path, const char* path) {
 }
 
 /**
-  prepend the chroot path if available else return the path
-*/
-static char* prepend_string(zhandle_t *zh, const char* client_path) {
+ * Map a client path to a server path under the chroot.
+ *
+ * A valid client path is absolute. The chroot prefix does not make an
+ * invalid path valid. A sequential create of the client root stays in
+ * the chroot namespace. A null result is an invalid path or a failed
+ * allocation.
+ */
+static char* prepend_chroot(zhandle_t *zh, const char* client_path, int mode) {
+    size_t chroot_len;
+    size_t path_len;
     char *ret_str;
     if (zh == NULL || zh->chroot == NULL)
         return (char *) client_path;
-    // handle the chroot itself, client_path = "/"
-    if (strlen(client_path) == 1) {
+    if (client_path == NULL || client_path[0] != '/')
+        return NULL;
+    /*
+     * The client root is the chroot node. A sequential create of the root
+     * keeps a slash at the end of the server path. The server adds the
+     * sequence number as a child of the chroot, not as a sibling.
+     */
+    if (client_path[1] == '\0' && !ZOOKEEPER_IS_SEQUENCE(mode)) {
         return strdup(zh->chroot);
     }
-    ret_str = (char *) malloc(strlen(zh->chroot) + strlen(client_path) + 1);
-    strcpy(ret_str, zh->chroot);
-    return strcat(ret_str, client_path);
+    chroot_len = strlen(zh->chroot);
+    path_len = strlen(client_path);
+    ret_str = (char *) malloc(chroot_len + path_len + 1);
+    if (ret_str == NULL)
+        return NULL;
+    memcpy(ret_str, zh->chroot, chroot_len);
+    memcpy(ret_str + chroot_len, client_path, path_len + 1);
+    return ret_str;
 }
 
 /**
-   strip off the chroot string from the server path
-   if there is one else return the exact path
+ * Map a client path to a server path when the request does not create a
+ * sequential node.
+ */
+static char* prepend_string(zhandle_t *zh, const char* client_path) {
+    return prepend_chroot(zh, client_path, 0);
+}
+
+/**
+ * Give the error for a null result of prepend_chroot. An absolute client
+ * path maps to null only if the allocation fails.
+ */
+static int prepend_error(const char* client_path) {
+    return (client_path != NULL && client_path[0] == '/') ?
+        ZSYSTEMERROR : ZBADARGUMENTS;
+}
+
+/**
+ * Map a server path to a client path.
+ *
+ * The chroot prefix matches only at a path component boundary, f.e. a chroot
+ * of /app does not match the path /app2. Cluster configuration is not in
+ * the chroot namespace, so it is not affected by the chroot prefix.
+ * A chroot of /zookeeper is the exception. The configuration node is then
+ * inside the chroot, so the client reports its path as /config.
  */
 char* sub_string(zhandle_t *zh, const char* server_path) {
-    char *ret_str;
-    if (zh->chroot == NULL)
+    size_t chroot_len;
+    if (zh->chroot == NULL || server_path == NULL)
         return (char *) server_path;
     //ZOOKEEPER-1027
-    if (strncmp(server_path, zh->chroot, strlen(zh->chroot)) != 0) {
+    chroot_len = strlen(zh->chroot);
+    if (strncmp(server_path, zh->chroot, chroot_len) == 0) {
+        if (server_path[chroot_len] == '\0') {
+            return strdup("/");
+        }
+        if (server_path[chroot_len] == '/') {
+            return strdup(server_path + chroot_len);
+        }
+    }
+    if (strcmp(server_path, ZOO_CONFIG_NODE) != 0) {
         LOG_ERROR(LOGCALLBACK(zh), "server path %s does not include chroot path %s",
                    server_path, zh->chroot);
-        return (char *) server_path;
     }
-    if (strlen(server_path) == strlen(zh->chroot)) {
-        //return "/"
-        ret_str = strdup("/");
-        return ret_str;
-    }
-    ret_str = strdup(server_path + strlen(zh->chroot));
-    return ret_str;
+    return (char *) server_path;
 }
 
 static buffer_list_t *allocate_buffer(char *buff, int len)
@@ -1766,6 +1866,35 @@ static int queue_front_buffer_bytes(buffer_head_t *list, char *buff, int len)
     if (!b)
         return ZSYSTEMERROR;
     queue_buffer(list, b, 1);
+    return ZOK;
+}
+
+/*
+ * Pre-allocate send queue entry before registering completion callbacks.
+ * Pre-allocation guarantees that once a completion is registered, enqueuing
+ * cannot fail. If synchronous setup fails (rc != ZOK), no completion is
+ * registered and caller retains context ownership.
+ */
+static buffer_list_t *allocate_request_buffer(struct oarchive *oa, int *rc)
+{
+    buffer_list_t *b = allocate_buffer(get_buffer(oa), get_buffer_len(oa));
+    if (!b) {
+        *rc = ZSYSTEMERROR;
+    }
+    return b;
+}
+
+/*
+ * Enqueue pre-allocated request buffer on success, or deallocate it if
+ * an intermediate operation failed.
+ */
+static int queue_request_buffer(zhandle_t *zh, buffer_list_t *b, int rc)
+{
+    if (rc < 0) {
+        free(b);
+        return rc;
+    }
+    queue_buffer(&zh->to_send, b, 0);
     return ZOK;
 }
 
@@ -1940,6 +2069,13 @@ void free_completions(zhandle_t *zh,int callCompletion,int reason)
                 struct sync_completion
                             *sc = (struct sync_completion*)cptr->data;
                 sc->rc = reason;
+                /*
+                 * The caller reads the result array of a multi after the
+                 * wait ends. Fill every slot with the failure code first.
+                 */
+                if (cptr->c.type == COMPLETION_MULTI) {
+                    cleanup_failed_multi(zh, cptr->xid, reason, cptr);
+                }
                 notify_sync_completion(sc);
                 zh->outstanding_sync--;
                 destroy_completion_entry(cptr);
@@ -2054,101 +2190,167 @@ static int handle_socket_error_msg(zhandle_t *zh, int line, const char *func, in
     return rc;
 }
 
+/*
+ * Apply one SetAuth reply to the head of the pending FIFO. The server
+ * replies to SetAuth in receive order, so the head is the matching request.
+ * An empty FIFO means the reply is not for this handle. The client ignores
+ * it. The session stays connected.
+ */
 static void auth_completion_func(int rc, zhandle_t* zh)
 {
-    void_completion_t auth_completion = NULL;
-    auth_completion_list_t a_list;
-    auth_completion_list_t *a_tmp;
+    auth_request_t *req;
 
     if(zh==NULL)
         return;
 
     zoo_lock_auth(zh);
-
+    req = zh->auth_h.pending;
+    if (req == NULL) {
+        zoo_unlock_auth(zh);
+        LOG_WARN(LOGCALLBACK(zh),
+                 "Ignoring an authentication reply (rc=%d) that has no pending request",
+                 rc);
+        return;
+    }
+    zh->auth_h.pending = req->next;
     if(rc!=0){
         zh->state=ZOO_AUTH_FAILED_STATE;
-    }else{
-        //change state for all auths
-        mark_active_auth(zh);
     }
-    a_list.completion = NULL;
-    a_list.next = NULL;
-    get_auth_completions(&zh->auth_h, &a_list);
     zoo_unlock_auth(zh);
     if (rc) {
         LOG_ERROR(LOGCALLBACK(zh), "Authentication scheme %s failed. Connection closed.",
-                   zh->auth_h.auth->scheme);
+                   req->auth->scheme);
     }
     else {
-        LOG_INFO(LOGCALLBACK(zh), "Authentication scheme %s succeeded", zh->auth_h.auth->scheme);
+        LOG_INFO(LOGCALLBACK(zh), "Authentication scheme %s succeeded", req->auth->scheme);
     }
-    a_tmp = &a_list;
-    // chain call user's completion function
-    while (a_tmp->completion != NULL) {
-        auth_completion = a_tmp->completion;
-        auth_completion(rc, a_tmp->auth_data);
-        a_tmp = a_tmp->next;
-        if (a_tmp == NULL)
-            break;
+    if (req->completion) {
+        req->completion(rc, req->data);
     }
-    free_auth_completion(&a_list);
+    free(req);
 }
 
-static int send_info_packet(zhandle_t *zh, auth_info* auth) {
+/*
+ * Enqueue one SetAuth frame and its pending-FIFO entry as one locked
+ * operation. add_to_front must match the send-queue position. Then the FIFO
+ * stays in wire order. If the credential has a completion, that completion
+ * moves to the pending entry.
+ */
+static int send_info_packet(zhandle_t *zh, auth_info* auth, int add_to_front) {
     struct oarchive *oa;
     struct RequestHeader h = {AUTH_XID, ZOO_SETAUTH_OP};
     struct AuthPacket req;
+    auth_request_t *ar;
+    auth_request_t **link;
+    buffer_list_t *b = NULL;
     int rc;
+
+    ar = calloc(1, sizeof(*ar));
+    if (ar == NULL) {
+        return ZSYSTEMERROR;
+    }
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     req.type=0;   // ignored by the server
     req.scheme = auth->scheme;
     req.auth = auth->auth;
     rc = rc < 0 ? rc : serialize_AuthPacket(oa, "req", &req);
-    /* add this buffer to the head of the send queue */
-    rc = rc < 0 ? rc : queue_front_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    if (rc >= 0) {
+        b = allocate_buffer(get_buffer(oa), get_buffer_len(oa));
+        if (b == NULL) {
+            rc = ZSYSTEMERROR;
+        }
+    }
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
+    if (rc < 0) {
+        free(ar);
+        return rc;
+    }
 
-    return rc;
+    ar->auth = auth;
+    ar->completion = auth->completion;
+    ar->data = auth->data;
+    auth->completion = NULL;
+    queue_buffer(&zh->to_send, b, add_to_front);
+    link = &zh->auth_h.pending;
+    if (!add_to_front) {
+        while (*link != NULL) {
+            link = &(*link)->next;
+        }
+    }
+    ar->next = *link;
+    *link = ar;
+    return ZOK;
 }
 
-/** send all auths, not just the last one **/
+/*
+ * Drop unsent SetAuth frames from the send queue. This runs before a session
+ * resends credentials. A leftover frame would send the same credential twice,
+ * and its reply would have no FIFO entry.
+ */
+static void remove_auth_frames(buffer_head_t *list)
+{
+    buffer_list_t *b;
+    buffer_list_t *next;
+    buffer_list_t *last = NULL;
+    int32_t type;
+
+    lock_buffer_list(list);
+    for (b = list->head; b != NULL; b = next) {
+        next = b->next;
+        if (extract_request_type(b->buffer, b->len, &type) == ZOK &&
+            type == ZOO_SETAUTH_OP) {
+            if (last == NULL) {
+                list->head = next;
+            } else {
+                last->next = next;
+            }
+            free_buffer(b);
+        } else {
+            last = b;
+        }
+    }
+    list->last = last;
+    unlock_buffer_list(list);
+}
+
+/*
+ * Resend every stored credential on a newly established session. First
+ * return pending completions to their credentials and drop leftover SetAuth
+ * frames. Then enqueue one new frame per credential. Any unsent completion
+ * goes with that frame.
+ */
 static int send_auth_info(zhandle_t *zh) {
-    int rc = 0;
+    int rc = ZOK;
     auth_info *auth = NULL;
+    auth_request_t *req;
 
     zoo_lock_auth(zh);
+    while ((req = zh->auth_h.pending) != NULL) {
+        zh->auth_h.pending = req->next;
+        if (req->completion) {
+            req->auth->completion = req->completion;
+            req->auth->data = req->data;
+        }
+        free(req);
+    }
+    remove_auth_frames(&zh->to_send);
     auth = zh->auth_h.auth;
     if (auth == NULL) {
         zoo_unlock_auth(zh);
         return ZOK;
     }
     while (auth != NULL) {
-        rc = send_info_packet(zh, auth);
+        int auth_rc = send_info_packet(zh, auth, 1);
+        if (auth_rc < 0) {
+            rc = auth_rc;
+        }
         auth = auth->next;
     }
     zoo_unlock_auth(zh);
     LOG_DEBUG(LOGCALLBACK(zh), "Sending all auth info request to %s", zoo_get_current_server(zh));
     return (rc <0) ? ZMARSHALLINGERROR:ZOK;
-}
-
-static int send_last_auth_info(zhandle_t *zh)
-{
-    int rc = 0;
-    auth_info *auth = NULL;
-
-    zoo_lock_auth(zh);
-    auth = get_last_auth(&zh->auth_h);
-    if(auth==NULL) {
-      zoo_unlock_auth(zh);
-      return ZOK; // there is nothing to send
-    }
-    rc = send_info_packet(zh, auth);
-    zoo_unlock_auth(zh);
-    LOG_DEBUG(LOGCALLBACK(zh), "Sending auth info request to %s",zoo_get_current_server(zh));
-    return (rc < 0)?ZMARSHALLINGERROR:ZOK;
 }
 
 static void free_key_list(char **list, int count)
@@ -2191,8 +2393,8 @@ static int send_set_watches(zhandle_t *zh)
     /* add this buffer to the head of the send queue */
     rc = rc < 0 ? rc : queue_front_buffer_bytes(&zh->to_send, get_buffer(oa),
             get_buffer_len(oa));
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
     free_key_list(req.dataWatches.data, req.dataWatches.count);
     free_key_list(req.existWatches.data, req.existWatches.count);
     free_key_list(req.childWatches.data, req.childWatches.count);
@@ -2296,6 +2498,13 @@ static int prime_connection(zhandle_t *zh)
     }
     zh->state = ZOO_ASSOCIATING_STATE;
 
+    /*
+     * Discard any partial response buffer from a previous connection
+     * before resetting input_buffer to the handshake primer.
+     */
+    if (zh->input_buffer && zh->input_buffer != &zh->primer_buffer) {
+        free_buffer(zh->input_buffer);
+    }
     zh->input_buffer = &zh->primer_buffer;
     memset(zh->input_buffer->buffer, 0, zh->input_buffer->len);
 
@@ -2349,7 +2558,7 @@ static struct timeval get_timeval(int interval)
     rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
             get_buffer_len(oa));
     leave_critical(zh);
-    close_buffer_oarchive(&oa, 0);
+    close_buffer_oarchive(&oa, rc < 0);
     return rc<0 ? rc : adaptor_send_queue(zh, 0);
 }
 
@@ -2615,7 +2824,8 @@ int zookeeper_interest(zhandle_t *zh, socket_t *fd, int *interest,
                 if (zh->fd->cert != NULL) {
                     // We do SSL_connect() here
                     if (init_ssl_for_handler(zh) != ZOK) {
-                        return ZSSLCONNECTIONERROR;
+                        /* Balance reference count incremented by api_prolog(). */
+                        return api_epilog(zh, ZSSLCONNECTIONERROR);
                     }
                 }
 #endif
@@ -2761,18 +2971,28 @@ static int init_ssl_for_socket(zsock_t *fd, zhandle_t *zh, int fail_on_error) {
         method = TLS_client_method();
 #endif
         fd->ssl_ctx = SSL_CTX_new(method);
+        if (fd->ssl_ctx == NULL) {
+            LOG_ERROR(LOGCALLBACK(zh), "error creating ssl context");
+            if (fail_on_error) {
+                return handle_socket_error_msg(zh, __LINE__, __func__, ZSSLCONNECTIONERROR, "error creating ssl context");
+            }
+            return ZSSLCONNECTIONERROR;
+        }
         ctx = &fd->ssl_ctx;
 
+        /* Clear the SSL_CTX reference on error, so that no dangling pointer stays. */
         SSL_CTX_set_verify(*ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, 0);
         /*SERVER CA FILE*/
         if (SSL_CTX_load_verify_locations(*ctx, fd->cert->ca, 0) != 1) {
             SSL_CTX_free(*ctx);
+            *ctx = NULL;
             LOG_ERROR(LOGCALLBACK(zh), "Failed to load CA file %s", fd->cert->ca);
             errno = EINVAL;
             return ZBADARGUMENTS;
         }
         if (SSL_CTX_set_default_verify_paths(*ctx) != 1) {
             SSL_CTX_free(*ctx);
+            *ctx = NULL;
             LOG_ERROR(LOGCALLBACK(zh), "Call to SSL_CTX_set_default_verify_paths failed");
             errno = EINVAL;
             return ZBADARGUMENTS;
@@ -2782,6 +3002,7 @@ static int init_ssl_for_socket(zsock_t *fd, zhandle_t *zh, int fail_on_error) {
             /*CLIENT CA FILE (With Certificate Chain)*/
             if (SSL_CTX_use_certificate_chain_file(*ctx, fd->cert->cert) != 1) {
                 SSL_CTX_free(*ctx);
+                *ctx = NULL;
                 LOG_ERROR(LOGCALLBACK(zh), "Failed to load client certificate chain from %s", fd->cert->cert);
                 errno = EINVAL;
                 return ZBADARGUMENTS;
@@ -2790,6 +3011,7 @@ static int init_ssl_for_socket(zsock_t *fd, zhandle_t *zh, int fail_on_error) {
             SSL_CTX_set_default_passwd_cb_userdata(*ctx, fd->cert->passwd);
             if (SSL_CTX_use_PrivateKey_file(*ctx, fd->cert->key, SSL_FILETYPE_PEM) != 1) {
                 SSL_CTX_free(*ctx);
+                *ctx = NULL;
                 LOG_ERROR(LOGCALLBACK(zh), "Failed to load client private key from %s", fd->cert->key);
                 errno = EINVAL;
                 return ZBADARGUMENTS;
@@ -2797,6 +3019,7 @@ static int init_ssl_for_socket(zsock_t *fd, zhandle_t *zh, int fail_on_error) {
             /*CHECK*/
             if (SSL_CTX_check_private_key(*ctx) != 1) {
                 SSL_CTX_free(*ctx);
+                *ctx = NULL;
                 LOG_ERROR(LOGCALLBACK(zh), "SSL_CTX_check_private_key failed");
                 errno = EINVAL;
                 return ZBADARGUMENTS;
@@ -2807,6 +3030,8 @@ static int init_ssl_for_socket(zsock_t *fd, zhandle_t *zh, int fail_on_error) {
 
         fd->ssl_sock = SSL_new(*ctx);
         if (fd->ssl_sock == NULL) {
+            SSL_CTX_free(*ctx);
+            *ctx = NULL;
             if (fail_on_error) {
                 return handle_socket_error_msg(zh, __LINE__, __func__, ZSSLCONNECTIONERROR, "error creating ssl context");
             } else {
@@ -2907,7 +3132,7 @@ int queue_sasl_request(zhandle_t *zh, const char *client_data, int client_data_l
     int rc;
 
     /* Java client use normal xid, too. */
-    struct RequestHeader h = { get_xid(), ZOO_SASL_OP };
+    struct RequestHeader h = { get_xid(zh), ZOO_SASL_OP };
     struct GetSASLRequest req = { { client_data_len, client_data_len>0 ? (char *) client_data : "" } };
 
     oa = create_buffer_oarchive();
@@ -2915,7 +3140,7 @@ int queue_sasl_request(zhandle_t *zh, const char *client_data, int client_data_l
     rc = rc < 0 ? rc : serialize_GetSASLRequest(oa, "req", &req);
     rc = rc < 0 ? rc : queue_front_buffer_bytes(&zh->to_send, get_buffer(oa),
          get_buffer_len(oa));
-    close_buffer_oarchive(&oa, 0);
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh),
         "SASL: Queued request len=%d rc=%d", client_data_len, rc);
@@ -3127,13 +3352,17 @@ static int queue_session_event(zhandle_t *zh, int state)
         goto error;
     }
     cptr = create_completion_entry(zh, WATCHER_EVENT_XID,-1,0,0,0,0);
+    if (!cptr) {
+        close_buffer_oarchive(&oa, 1);
+        goto error;
+    }
     cptr->buffer = allocate_buffer(get_buffer(oa), get_buffer_len(oa));
-    cptr->buffer->curr_offset = get_buffer_len(oa);
     if (!cptr->buffer) {
         free(cptr);
         close_buffer_oarchive(&oa, 1);
         goto error;
     }
+    cptr->buffer->curr_offset = get_buffer_len(oa);
     /* We queued the buffer, so don't free it */
     close_buffer_oarchive(&oa, 0);
     lock_watchers(zh);
@@ -3184,16 +3413,47 @@ static void cleanup_failed_multi(zhandle_t *zh, int xid, int rc, completion_list
     }
 }
 
+/*
+ * Deliver a Create2Response to a string completion. The server answers
+ * container creates in a multi with a path and a stat. The sub-operation
+ * result has no place for the stat, so this function discards it.
+ */
+static void deserialize_create2_to_string(zhandle_t *zh, int rc,
+        completion_list_t *cptr, struct iarchive *ia)
+{
+    struct Create2Response res;
+    const char *client_path;
+    memset(&res, 0, sizeof(res));
+    deserialize_Create2Response(ia, "reply", &res);
+    client_path = sub_string(zh, res.path);
+    cptr->c.string_result(rc, client_path, cptr->data);
+    free_duplicate_path(client_path, res.path);
+    deallocate_Create2Response(&res);
+}
+
+/*
+ * Decode the sub-results of a multi reply. The completion type of each
+ * sub-operation selects its record format. Two wire types are exceptions.
+ * An error result has an ErrorResponse, and a container create has a
+ * Create2Response. Every sub-operation gets a result. This is also true
+ * when the reply does not match the request.
+ */
 static int deserialize_multi(zhandle_t *zh, int xid, completion_list_t *cptr, struct iarchive *ia)
 {
     int rc = 0;
     completion_head_t *clist = &cptr->c.clist;
     struct MultiHeader mhdr = {0, 0, 0};
     assert(clist);
-    deserialize_MultiHeader(ia, "multiheader", &mhdr);
+    if (deserialize_MultiHeader(ia, "multiheader", &mhdr) < 0) {
+        mhdr.done = 1;
+    }
     while (!mhdr.done) {
         completion_list_t *entry = dequeue_completion_nolock(clist);
-        assert(entry);
+        if (entry == NULL) {
+            LOG_ERROR(LOGCALLBACK(zh),
+                    "Multi reply xid=%#x has more results than operations", xid);
+            return ZMARSHALLINGERROR;
+        }
 
         if (mhdr.type == -1) {
             struct ErrorResponse er;
@@ -3204,12 +3464,25 @@ static int deserialize_multi(zhandle_t *zh, int xid, completion_list_t *cptr, st
             }
         }
 
-        deserialize_response(zh, entry->c.type, xid, mhdr.type == -1, mhdr.err, entry, ia);
-        deserialize_MultiHeader(ia, "multiheader", &mhdr);
+        if (mhdr.type == ZOO_CREATE2_OP && entry->c.type == COMPLETION_STRING) {
+            deserialize_create2_to_string(zh, mhdr.err, entry, ia);
+        } else {
+            deserialize_response(zh, entry->c.type, xid, mhdr.type == -1, mhdr.err, entry, ia);
+        }
+        if (deserialize_MultiHeader(ia, "multiheader", &mhdr) < 0) {
+            mhdr.done = 1;
+        }
         //While deserializing the response we must destroy completion entry for each operation in
         //the zoo_multi transaction. Otherwise this results in memory leak when client invokes zoo_multi
         //operation.
         destroy_completion_entry(entry);
+    }
+
+    if (clist->head != NULL) {
+        LOG_ERROR(LOGCALLBACK(zh),
+                "Multi reply xid=%#x has fewer results than operations", xid);
+        cleanup_failed_multi(zh, xid, ZMARSHALLINGERROR, cptr);
+        rc = ZMARSHALLINGERROR;
     }
 
     return rc;
@@ -3501,7 +3774,7 @@ int zookeeper_process(zhandle_t *zh, int events)
                 return api_epilog(zh,
                                   handle_socket_error_msg(zh, __LINE__, __func__, ZRUNTIMEINCONSISTENCY,
                                   "unexpected server response: expected %#x, but received %#x",
-                                  hdr.xid,cptr->xid));
+                                  cptr->xid,hdr.xid));
             }
 
             if (hdr.zxid > 0) {
@@ -3659,12 +3932,25 @@ static completion_list_t* do_create_completion_entry(zhandle_t *zh, int xid,
     return c;
 }
 
+/* Deallocate completion list entries without invoking callbacks. */
+static void destroy_completion_list(completion_head_t *list)
+{
+    completion_list_t *entry;
+    while ((entry = dequeue_completion_nolock(list)) != NULL) {
+        destroy_completion_entry(entry);
+    }
+}
+
 static void destroy_completion_entry(completion_list_t* c){
     if(c!=0){
         destroy_watcher_registration(c->watcher);
         destroy_watcher_deregistration(c->watcher_deregistration);
         if(c->buffer!=0)
             free_buffer(c->buffer);
+        /* Release nested operation completion entries for multi-op requests. */
+        if (c->c.type == COMPLETION_MULTI) {
+            destroy_completion_list(&c->c.clist);
+        }
         free(c);
     }
 }
@@ -3702,12 +3988,23 @@ static void queue_completion(completion_head_t *list, completion_list_t *c,
     unlock_completion_list(list);
 }
 
+/*
+ * Registers completion entry and assumes ownership of watcher registrations,
+ * deregistrations, and sub-op lists, freeing them on registration failure.
+ */
 static int add_completion(zhandle_t *zh, int xid, int completion_type,
         const void *dc, const void *data, int add_to_front,
         watcher_registration_t* wo, completion_head_t *clist)
 {
     completion_list_t *c =create_completion_entry(zh, xid, completion_type, dc,
             data, wo, clist);
+    if (!c) {
+        destroy_watcher_registration(wo);
+        if (clist) {
+            destroy_completion_list(clist);
+        }
+        return ZSYSTEMERROR;
+    }
     return do_add_completion(zh, dc, c, add_to_front);
 }
 
@@ -3717,6 +4014,13 @@ static int add_completion_deregistration(zhandle_t *zh, int xid,
 {
     completion_list_t *c = create_completion_entry_deregistration(zh, xid,
            completion_type, dc, data, wdo, clist);
+    if (!c) {
+        destroy_watcher_deregistration(wdo);
+        if (clist) {
+            destroy_completion_list(clist);
+        }
+        return ZSYSTEMERROR;
+    }
     return do_add_completion(zh, dc, c, add_to_front);
 }
 
@@ -3727,14 +4031,19 @@ static int do_add_completion(zhandle_t *zh, const void *dc,
     if (!c)
         return ZSYSTEMERROR;
     lock_completion_list(&zh->sent_requests);
-    if (zh->close_requested != 1) {
+    /*
+     * Refuse new requests on a closing or unrecoverable handle. No later
+     * teardown drains the queue, so a synchronous caller waits forever.
+     */
+    if (zh->close_requested != 1 && !is_unrecoverable(zh)) {
         queue_completion_nolock(&zh->sent_requests, c, add_to_front);
         if (dc == SYNCHRONOUS_MARKER) {
             zh->outstanding_sync++;
         }
         rc = ZOK;
     } else {
-        free(c);
+        /* Release completion entry along with associated watcher or multi metadata. */
+        destroy_completion_entry(c);
         rc = ZINVALIDSTATE;
     }
     unlock_completion_list(&zh->sent_requests);
@@ -3841,11 +4150,19 @@ int wait_for_session_to_be_closed(zhandle_t *zh, int timeout_ms)
 int zookeeper_close(zhandle_t *zh)
 {
     int rc=ZOK;
+    int refs;
     if (zh==0)
         return ZBADARGUMENTS;
 
+    /*
+     * Take the reference before the close becomes visible. When the
+     * adaptor threads see close_requested, they stop and release their
+     * references. If they release the last reference first, they free
+     * the handle while this function still uses it.
+     */
+    refs = inc_ref_counter(zh,1);
     zh->close_requested=1;
-    if (inc_ref_counter(zh,1)>1) {
+    if (refs>1) {
         /* We have incremented the ref counter to prevent the
          * completions from calling zookeeper_close before we have
          * completed the adaptor_finish call below. */
@@ -3865,14 +4182,14 @@ int zookeeper_close(zhandle_t *zh)
      * destroy the handle later. */
     if (is_connected(zh)) {
         struct oarchive *oa;
-        struct RequestHeader h = {get_xid(), ZOO_CLOSE_OP};
+        struct RequestHeader h = {get_xid(zh), ZOO_CLOSE_OP};
         LOG_INFO(LOGCALLBACK(zh), "Closing zookeeper sessionId=%#llx to %s\n",
             zh->client_id.client_id, zoo_get_current_server(zh));
         oa = create_buffer_oarchive();
         rc = serialize_RequestHeader(oa, "header", &h);
         rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa), get_buffer_len(oa));
-        /* We queued the buffer, so don't free it */
-        close_buffer_oarchive(&oa, 0);
+        /* Free serialized buffer if not enqueued */
+        close_buffer_oarchive(&oa, rc < 0);
         if (rc < 0) {
             LOG_DEBUG(LOGCALLBACK(zh), "Error during closing zookeeper session, sessionId=%#llx to %s (error: %d)\n",
                 zh->client_id.client_id, zoo_get_current_server(zh), rc);
@@ -3953,13 +4270,23 @@ static int Request_path_init(zhandle_t *zh, int mode,
 {
     assert(path_out);
 
-    *path_out = prepend_string(zh, path);
+    *path_out = prepend_chroot(zh, path, mode);
+    /*
+     * Restore *path_out to caller's original path pointer on validation
+     * failure so caller-side free_duplicate_path() remains safe.
+     */
+    if (*path_out == NULL) {
+        *path_out = (char *)path;
+        return prepend_error(path);
+    }
     if (zh == NULL || !isValidPath(*path_out, mode)) {
         free_duplicate_path(*path_out, path);
+        *path_out = (char *)path;
         return ZBADARGUMENTS;
     }
     if (is_unrecoverable(zh)) {
         free_duplicate_path(*path_out, path);
+        *path_out = (char *)path;
         return ZINVALIDSTATE;
     }
 
@@ -4004,9 +4331,10 @@ int zoo_awget(zhandle_t *zh, const char *path,
         watcher_fn watcher, void* watcherCtx,
         data_completion_t dc, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
     char *server_path = prepend_string(zh, path);
-    struct RequestHeader h = {get_xid(), ZOO_GETDATA_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_GETDATA_OP};
     struct GetDataRequest req =  { (char*)server_path, watcher!=0 };
     int rc;
 
@@ -4021,15 +4349,15 @@ int zoo_awget(zhandle_t *zh, const char *path,
     oa=create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_GetDataRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_data_completion(zh, h.xid, dc, data,
     create_watcher_registration(server_path,data_result_checker,watcher,watcherCtx));
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(server_path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4046,13 +4374,17 @@ int zoo_agetconfig(zhandle_t *zh, int watch, data_completion_t dc,
 int zoo_awgetconfig(zhandle_t *zh, watcher_fn watcher, void* watcherCtx,
         data_completion_t dc, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
     char *path = ZOO_CONFIG_NODE;
     char *server_path = ZOO_CONFIG_NODE;
-    struct RequestHeader h = { get_xid(), ZOO_GETDATA_OP };
+    struct RequestHeader h = { get_xid(zh), ZOO_GETDATA_OP };
     struct GetDataRequest req =  { (char*)server_path, watcher!=0 };
     int rc;
 
+    if (server_path == NULL) {
+        return prepend_error(path);
+    }
     if (zh==0 || !isValidPath(server_path, 0)) {
         free_duplicate_path(server_path, path);
         return ZBADARGUMENTS;
@@ -4064,15 +4396,15 @@ int zoo_awgetconfig(zhandle_t *zh, watcher_fn watcher, void* watcherCtx,
     oa=create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_GetDataRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_data_completion(zh, h.xid, dc, data,
                                            create_watcher_registration(server_path,data_result_checker,watcher,watcherCtx));
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-                                          get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(server_path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
                zoo_get_current_server(zh));
@@ -4083,8 +4415,9 @@ int zoo_awgetconfig(zhandle_t *zh, watcher_fn watcher, void* watcherCtx,
 int zoo_areconfig(zhandle_t *zh, const char *joining, const char *leaving,
        const char *members, int64_t version, data_completion_t dc, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = { get_xid(), ZOO_RECONFIG_OP };
+    struct RequestHeader h = { get_xid(zh), ZOO_RECONFIG_OP };
     struct ReconfigRequest req;
    int rc = 0;
 
@@ -4102,13 +4435,13 @@ int zoo_areconfig(zhandle_t *zh, const char *joining, const char *leaving,
    req.curConfigId = version;
     rc = serialize_RequestHeader(oa, "header", &h);
    rc = rc < 0 ? rc : serialize_ReconfigRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_data_completion(zh, h.xid, dc, data, NULL);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending Reconfig request xid=%#x to %s",h.xid, zoo_get_current_server(zh));
 
@@ -4134,8 +4467,9 @@ static int SetDataRequest_init(zhandle_t *zh, struct SetDataRequest *req,
 int zoo_aset(zhandle_t *zh, const char *path, const char *buffer, int buflen,
         int version, stat_completion_t dc, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_SETDATA_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_SETDATA_OP};
     struct SetDataRequest req;
     int rc = SetDataRequest_init(zh, &req, path, buffer, buflen, version);
     if (rc != ZOK) {
@@ -4144,14 +4478,14 @@ int zoo_aset(zhandle_t *zh, const char *path, const char *buffer, int buflen,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_SetDataRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_stat_completion(zh, h.xid, dc, data,0);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4229,8 +4563,9 @@ int zoo_acreate_ttl(zhandle_t *zh, const char *path, const char *value,
         int valuelen, const struct ACL_vector *acl_entries, int mode, int64_t ttl,
         string_completion_t completion, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), get_create_op_type(mode, ZOO_CREATE_OP)};
+    struct RequestHeader h = {get_xid(zh), get_create_op_type(mode, ZOO_CREATE_OP)};
     int rc;
     char *req_path;
 
@@ -4270,14 +4605,14 @@ int zoo_acreate_ttl(zhandle_t *zh, const char *path, const char *value,
         req_path = req.path;
     }
 
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_string_completion(zh, h.xid, completion, data);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req_path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4296,8 +4631,9 @@ int zoo_acreate2_ttl(zhandle_t *zh, const char *path, const char *value,
         int valuelen, const struct ACL_vector *acl_entries, int mode, int64_t ttl,
         string_stat_completion_t completion, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = { get_xid(), get_create_op_type(mode, ZOO_CREATE2_OP) };
+    struct RequestHeader h = { get_xid(zh), get_create_op_type(mode, ZOO_CREATE2_OP) };
     int rc;
     char *req_path;
 
@@ -4336,14 +4672,14 @@ int zoo_acreate2_ttl(zhandle_t *zh, const char *path, const char *value,
         req_path = req.path;
     }
 
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_string_stat_completion(zh, h.xid, completion, data);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req_path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4365,8 +4701,9 @@ int DeleteRequest_init(zhandle_t *zh, struct DeleteRequest *req,
 int zoo_adelete(zhandle_t *zh, const char *path, int version,
         void_completion_t completion, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_DELETE_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_DELETE_OP};
     struct DeleteRequest req;
     int rc = DeleteRequest_init(zh, &req, path, version);
     if (rc != ZOK) {
@@ -4375,14 +4712,14 @@ int zoo_adelete(zhandle_t *zh, const char *path, int version,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_DeleteRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_void_completion(zh, h.xid, completion, data);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4400,8 +4737,9 @@ int zoo_awexists(zhandle_t *zh, const char *path,
         watcher_fn watcher, void* watcherCtx,
         stat_completion_t completion, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_EXISTS_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_EXISTS_OP};
     struct ExistsRequest req;
     int rc = Request_path_watch_init(zh, 0, &req.path, path,
             &req.watch, watcher != NULL);
@@ -4411,16 +4749,16 @@ int zoo_awexists(zhandle_t *zh, const char *path,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_ExistsRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_stat_completion(zh, h.xid, completion, data,
         create_watcher_registration(req.path,exists_result_checker,
                 watcher,watcherCtx));
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4433,8 +4771,9 @@ static int zoo_awget_children_(zhandle_t *zh, const char *path,
          strings_completion_t sc,
          const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_GETCHILDREN_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_GETCHILDREN_OP};
     struct GetChildrenRequest req ;
     int rc = Request_path_watch_init(zh, 0, &req.path, path,
             &req.watch, watcher != NULL);
@@ -4444,15 +4783,15 @@ static int zoo_awget_children_(zhandle_t *zh, const char *path,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_GetChildrenRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_strings_completion(zh, h.xid, sc, data,
             create_watcher_registration(req.path,child_result_checker,watcher,watcherCtx));
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4479,9 +4818,10 @@ static int zoo_awget_children2_(zhandle_t *zh, const char *path,
          strings_stat_completion_t ssc,
          const void *data)
 {
+    buffer_list_t *b;
     /* invariant: (sc == NULL) != (sc == NULL) */
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_GETCHILDREN2_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_GETCHILDREN2_OP};
     struct GetChildren2Request req ;
     int rc = Request_path_watch_init(zh, 0, &req.path, path,
             &req.watch, watcher != NULL);
@@ -4491,15 +4831,15 @@ static int zoo_awget_children2_(zhandle_t *zh, const char *path,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_GetChildren2Request(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_strings_stat_completion(zh, h.xid, ssc, data,
             create_watcher_registration(req.path,child_result_checker,watcher,watcherCtx));
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4524,8 +4864,9 @@ int zoo_awget_children2(zhandle_t *zh, const char *path,
 int zoo_async(zhandle_t *zh, const char *path,
         string_completion_t completion, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_SYNC_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_SYNC_OP};
     struct SyncRequest req;
     int rc = Request_path_init(zh, 0, &req.path, path);
     if (rc != ZOK) {
@@ -4534,14 +4875,14 @@ int zoo_async(zhandle_t *zh, const char *path,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_SyncRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_string_completion(zh, h.xid, completion, data);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4553,8 +4894,9 @@ int zoo_async(zhandle_t *zh, const char *path,
 int zoo_aget_acl(zhandle_t *zh, const char *path, acl_completion_t completion,
         const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_GETACL_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_GETACL_OP};
     struct GetACLRequest req;
     int rc = Request_path_init(zh, 0, &req.path, path) ;
     if (rc != ZOK) {
@@ -4563,14 +4905,14 @@ int zoo_aget_acl(zhandle_t *zh, const char *path, acl_completion_t completion,
     oa = create_buffer_oarchive();
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_GetACLRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_acl_completion(zh, h.xid, completion, data);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4581,8 +4923,9 @@ int zoo_aget_acl(zhandle_t *zh, const char *path, acl_completion_t completion,
 int zoo_aset_acl(zhandle_t *zh, const char *path, int version,
         struct ACL_vector *acl, void_completion_t completion, const void *data)
 {
+    buffer_list_t *b;
     struct oarchive *oa;
-    struct RequestHeader h = {get_xid(), ZOO_SETACL_OP};
+    struct RequestHeader h = {get_xid(zh), ZOO_SETACL_OP};
     struct SetACLRequest req;
     int rc = Request_path_init(zh, 0, &req.path, path);
     if (rc != ZOK) {
@@ -4593,14 +4936,14 @@ int zoo_aset_acl(zhandle_t *zh, const char *path, int version,
     req.version = version;
     rc = serialize_RequestHeader(oa, "header", &h);
     rc = rc < 0 ? rc : serialize_SetACLRequest(oa, "req", &req);
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
     enter_critical(zh);
     rc = rc < 0 ? rc : add_void_completion(zh, h.xid, completion, data);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
     free_duplicate_path(req.path, path);
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",h.xid,path,
             zoo_get_current_server(zh));
@@ -4649,6 +4992,23 @@ static void op_result_stat_completion(int err, const struct Stat *stat, const vo
     }
 }
 
+/*
+ * Fail every result slot of a multi that zoo_amulti() does not submit.
+ * No reply arrives for such a multi, so the slots get the return code.
+ */
+static void fail_multi_results(int count, zoo_op_result_t *results, int rc)
+{
+    int i;
+    if (results == NULL) {
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        results[i].err = rc;
+        results[i].value = NULL;
+        results[i].stat = NULL;
+    }
+}
+
 static int CheckVersionRequest_init(zhandle_t *zh, struct CheckVersionRequest *req,
         const char *path, int version)
 {
@@ -4666,7 +5026,8 @@ static int CheckVersionRequest_init(zhandle_t *zh, struct CheckVersionRequest *r
 int zoo_amulti(zhandle_t *zh, int count, const zoo_op_t *ops,
         zoo_op_result_t *results, void_completion_t completion, const void *data)
 {
-    struct RequestHeader h = {get_xid(), ZOO_MULTI_OP};
+    buffer_list_t *b;
+    struct RequestHeader h = {get_xid(zh), ZOO_MULTI_OP};
     struct MultiHeader mh = {-1, 1, -1};
     struct oarchive *oa = create_buffer_oarchive();
     completion_head_t clist = { 0 };
@@ -4674,6 +5035,11 @@ int zoo_amulti(zhandle_t *zh, int count, const zoo_op_t *ops,
     int rc = serialize_RequestHeader(oa, "header", &h);
 
     int index = 0;
+    if (count > 0 && (ops == NULL || results == NULL)) {
+        close_buffer_oarchive(&oa, 1);
+        fail_multi_results(count, results, ZBADARGUMENTS);
+        return ZBADARGUMENTS;
+    }
     for (index=0; index < count; index++) {
         const zoo_op_t *op = ops+index;
         zoo_op_result_t *result = results+index;
@@ -4682,10 +5048,14 @@ int zoo_amulti(zhandle_t *zh, int count, const zoo_op_t *ops,
         struct MultiHeader mh = {op->type, 0, -1};
         rc = rc < 0 ? rc : serialize_MultiHeader(oa, "multiheader", &mh);
 
+        /*
+         * Clear sub-requests so cleanup on validation error safely skips
+         * uninitialized pointers.
+         */
         switch(op->type) {
             case ZOO_CREATE_CONTAINER_OP:
             case ZOO_CREATE_OP: {
-                struct CreateRequest req;
+                struct CreateRequest req = { 0 };
 
                 rc = rc < 0 ? rc : CreateRequest_init(zh, &req,
                                         op->create_op.path, op->create_op.data,
@@ -4695,77 +5065,110 @@ int zoo_amulti(zhandle_t *zh, int count, const zoo_op_t *ops,
                 result->value = op->create_op.buf;
                 result->valuelen = op->create_op.buflen;
 
-                enter_critical(zh);
-                entry = create_completion_entry(zh, h.xid, COMPLETION_STRING, op_result_string_completion, result, 0, 0);
-                leave_critical(zh);
+                if (rc >= 0) {
+                    enter_critical(zh);
+                    entry = create_completion_entry(zh, h.xid, COMPLETION_STRING, op_result_string_completion, result, 0, 0);
+                    leave_critical(zh);
+                }
                 free_duplicate_path(req.path, op->create_op.path);
                 break;
             }
 
             case ZOO_DELETE_OP: {
-                struct DeleteRequest req;
+                struct DeleteRequest req = { 0 };
                 rc = rc < 0 ? rc : DeleteRequest_init(zh, &req, op->delete_op.path, op->delete_op.version);
                 rc = rc < 0 ? rc : serialize_DeleteRequest(oa, "req", &req);
 
-                enter_critical(zh);
-                entry = create_completion_entry(zh, h.xid, COMPLETION_VOID, op_result_void_completion, result, 0, 0);
-                leave_critical(zh);
+                if (rc >= 0) {
+                    enter_critical(zh);
+                    entry = create_completion_entry(zh, h.xid, COMPLETION_VOID, op_result_void_completion, result, 0, 0);
+                    leave_critical(zh);
+                }
                 free_duplicate_path(req.path, op->delete_op.path);
                 break;
             }
 
             case ZOO_SETDATA_OP: {
-                struct SetDataRequest req;
+                struct SetDataRequest req = { 0 };
                 rc = rc < 0 ? rc : SetDataRequest_init(zh, &req,
                                         op->set_op.path, op->set_op.data,
                                         op->set_op.datalen, op->set_op.version);
                 rc = rc < 0 ? rc : serialize_SetDataRequest(oa, "req", &req);
                 result->stat = op->set_op.stat;
 
-                enter_critical(zh);
-                entry = create_completion_entry(zh, h.xid, COMPLETION_STAT, op_result_stat_completion, result, 0, 0);
-                leave_critical(zh);
+                if (rc >= 0) {
+                    enter_critical(zh);
+                    entry = create_completion_entry(zh, h.xid, COMPLETION_STAT, op_result_stat_completion, result, 0, 0);
+                    leave_critical(zh);
+                }
                 free_duplicate_path(req.path, op->set_op.path);
                 break;
             }
 
             case ZOO_CHECK_OP: {
-                struct CheckVersionRequest req;
+                struct CheckVersionRequest req = { 0 };
                 rc = rc < 0 ? rc : CheckVersionRequest_init(zh, &req,
                                         op->check_op.path, op->check_op.version);
                 rc = rc < 0 ? rc : serialize_CheckVersionRequest(oa, "req", &req);
 
-                enter_critical(zh);
-                entry = create_completion_entry(zh, h.xid, COMPLETION_VOID, op_result_void_completion, result, 0, 0);
-                leave_critical(zh);
+                if (rc >= 0) {
+                    enter_critical(zh);
+                    entry = create_completion_entry(zh, h.xid, COMPLETION_VOID, op_result_void_completion, result, 0, 0);
+                    leave_critical(zh);
+                }
                 free_duplicate_path(req.path, op->check_op.path);
                 break;
             }
 
             default:
                 LOG_ERROR(LOGCALLBACK(zh), "Unimplemented sub-op type=%d in multi-op", op->type);
-                return ZUNIMPLEMENTED;
+                /* Break loop to release accumulated completions before returning. */
+                rc = ZUNIMPLEMENTED;
+                break;
+        }
+        if (rc == ZUNIMPLEMENTED) {
+            break;
         }
 
-        queue_completion_nolock(&clist, entry, 0);
+        if (rc >= 0 && entry == NULL) {
+            rc = ZSYSTEMERROR;
+        }
+        if (entry) {
+            queue_completion_nolock(&clist, entry, 0);
+        }
     }
 
     rc = rc < 0 ? rc : serialize_MultiHeader(oa, "multiheader", &mh);
 
     /* BEGIN: CRTICIAL SECTION */
+    b = rc < 0 ? NULL : allocate_request_buffer(oa, &rc);
+    if (rc < 0) {
+        /* Release completion entries if buffer allocation failed before registration. */
+        destroy_completion_list(&clist);
+    }
     enter_critical(zh);
     rc = rc < 0 ? rc : add_multi_completion(zh, h.xid, completion, data, &clist);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
 
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending multi request xid=%#x with %d subrequests to %s",
             h.xid, index, zoo_get_current_server(zh));
 
-    return nonblocking_send(zh, rc);
+    /*
+     * A failed call-time check returns its own code. A serializer error
+     * becomes ZMARSHALLINGERROR.
+     */
+    if (rc != ZUNIMPLEMENTED && rc != ZBADARGUMENTS && rc != ZINVALIDSTATE
+            && rc != ZSYSTEMERROR) {
+        rc = nonblocking_send(zh, rc);
+    }
+    if (rc != ZOK) {
+        fail_multi_results(count, results, rc);
+    }
+    return rc;
 }
 
 typedef union WatchesRequest WatchesRequest;
@@ -4778,18 +5181,23 @@ union WatchesRequest {
 static int aremove_watches(
         zhandle_t *zh, const char *path, ZooWatcherType wtype,
         watcher_fn watcher, void *watcherCtx, int local,
-        void_completion_t *completion, const void *data, int all)
+        void_completion_t completion, const void *data, int all)
 {
+    buffer_list_t *b;
     char *server_path = prepend_string(zh, path);
     int rc;
-    struct oarchive *oa;
+    struct oarchive *oa = NULL;
     struct RequestHeader h = { 
-        get_xid(), 
+        get_xid(zh), 
         all ? ZOO_REMOVE_WATCHES : ZOO_CHECK_WATCHES 
     };
     WatchesRequest req;
     watcher_deregistration_t *wdo;
 
+    if (server_path == NULL) {
+        rc = prepend_error(path);
+        goto done;
+    }
     if (!zh || !isValidPath(server_path, 0)) {
         rc = ZBADARGUMENTS;
         goto done;
@@ -4807,12 +5215,11 @@ static int aremove_watches(
         goto done;
     }
 
+    /* A local removal is complete when this call returns. No reply comes,
+     * so this path does not use the completion or the data. */
     if (local) {
         removeWatchers(zh, server_path, wtype, watcher, watcherCtx);
         unlock_watchers(zh);
-#ifdef THREADED
-        notify_sync_completion((struct sync_completion *)data);
-#endif
         rc = ZOK;
         goto done;
     }
@@ -4843,15 +5250,21 @@ static int aremove_watches(
         goto done;
     }
 
+    b = allocate_request_buffer(oa, &rc);
+    if (!b) {
+        destroy_watcher_deregistration(wdo);
+        /* Match standard async failure error code on buffer allocation failure. */
+        rc = ZMARSHALLINGERROR;
+        goto done;
+    }
     enter_critical(zh);
     rc = add_completion_deregistration(
         zh, h.xid, COMPLETION_VOID, completion, data, 0, wdo, 0);
-    rc = rc < 0 ? rc : queue_buffer_bytes(&zh->to_send, get_buffer(oa),
-            get_buffer_len(oa));
+    rc = queue_request_buffer(zh, b, rc);
     leave_critical(zh);
 
-    /* We queued the buffer, so don't free it */
-    close_buffer_oarchive(&oa, 0);
+    /* Free serialized buffer if not enqueued */
+    close_buffer_oarchive(&oa, rc < 0);
 
     LOG_DEBUG(LOGCALLBACK(zh), "Sending request xid=%#x for path [%s] to %s",
               h.xid, path, zoo_get_current_server(zh));
@@ -4859,6 +5272,9 @@ static int aremove_watches(
     rc = nonblocking_send(zh, rc);
 
 done:
+    if (oa) {
+        close_buffer_oarchive(&oa, 1);
+    }
     free_duplicate_path(server_path, path);
     return rc;
 }
@@ -5083,6 +5499,8 @@ int zoo_add_auth(zhandle_t *zh,const char* scheme,const char* cert,
 {
     struct buffer auth;
     auth_info *authinfo;
+    int rc = ZOK;
+    int sent;
     if(scheme==NULL || zh==NULL)
         return ZBADARGUMENTS;
 
@@ -5107,25 +5525,49 @@ int zoo_add_auth(zhandle_t *zh,const char* scheme,const char* cert,
         auth.len = 0;
     }
 
-    zoo_lock_auth(zh);
-    authinfo = (auth_info*) malloc(sizeof(auth_info));
+    authinfo = (auth_info*) calloc(1, sizeof(auth_info));
+    if (authinfo == NULL) {
+        deallocate_Buffer(&auth);
+        return ZSYSTEMERROR;
+    }
     authinfo->scheme=strdup(scheme);
+    if (authinfo->scheme == NULL) {
+        deallocate_Buffer(&auth);
+        free(authinfo);
+        return ZSYSTEMERROR;
+    }
     authinfo->auth=auth;
     authinfo->completion=completion;
     authinfo->data=data;
     authinfo->next = NULL;
-    add_last_auth(&zh->auth_h, authinfo);
+
+    // Hold the auth lock across enqueue. This pairs the credential with its
+    // FIFO entry. Concurrent callers cannot send the same tail credential.
+    // Append the frame after earlier application requests. If the session
+    // is not connected, store the credential only. send_auth_info() sends
+    // it when the session is established.
+    zoo_lock_auth(zh);
+    sent = is_connected(zh);
+    if (sent) {
+        rc = send_info_packet(zh, authinfo, 0);
+    }
+    if (rc == ZOK) {
+        add_last_auth(&zh->auth_h, authinfo);
+    }
     zoo_unlock_auth(zh);
 
-    if (is_connected(zh) ||
-        // When associating, only send info packets if no SASL
-        // negotiation is planned.  (Such packets would be queued in
-        // front of SASL packets, which is forbidden, and SASL
-        // completion is followed by a 'send_auth_info' anyway.)
-        (zh->state == ZOO_ASSOCIATING_STATE && !has_sasl_client(zh))) {
-        return send_last_auth_info(zh);
+    if (rc != ZOK) {
+        // The credential is not in the list. The completion does not run.
+        free(authinfo->scheme);
+        deallocate_Buffer(&authinfo->auth);
+        free(authinfo);
+        return rc == ZSYSTEMERROR ? ZSYSTEMERROR : ZMARSHALLINGERROR;
     }
-
+    if (sent) {
+        LOG_DEBUG(LOGCALLBACK(zh), "Sending auth info request to %s",
+                  zoo_get_current_server(zh));
+        return nonblocking_send(zh, ZOK);
+    }
     return ZOK;
 }
 
@@ -5307,7 +5749,15 @@ static void process_sync_completion(zhandle_t *zh,
     case COMPLETION_VOID:
         break;
     case COMPLETION_MULTI:
-        sc->rc = deserialize_multi(zh, cptr->xid, cptr, ia);
+        /*
+         * A reply with an error in its header has no multi body. Fail
+         * every sub-operation with the header error.
+         */
+        if (sc->rc == 0) {
+            sc->rc = deserialize_multi(zh, cptr->xid, cptr, ia);
+        } else {
+            cleanup_failed_multi(zh, cptr->xid, sc->rc, cptr);
+        }
         break;
     default:
         LOG_DEBUG(LOGCALLBACK(zh), "Unsupported completion type=%d", cptr->c.type);
@@ -5426,7 +5876,11 @@ int zoo_get(zhandle_t *zh, const char *path, int watch, char *buffer,
             buffer,buffer_len,stat);
 }
 
-int zoo_wget(zhandle_t *zh, const char *path,
+/*
+ * Read a node and wait for the result. A configuration read uses the
+ * configuration call, because that node is not in the chroot namespace.
+ */
+static int wget_sync(zhandle_t *zh, int config, const char *path,
         watcher_fn watcher, void* watcherCtx,
         char *buffer, int* buffer_len, struct Stat *stat)
 {
@@ -5440,7 +5894,11 @@ int zoo_wget(zhandle_t *zh, const char *path,
 
     sc->u.data.buffer = buffer;
     sc->u.data.buff_len = *buffer_len;
-    rc=zoo_awget(zh, path, watcher, watcherCtx, SYNCHRONOUS_MARKER, sc);
+    if (config) {
+        rc=zoo_awgetconfig(zh, watcher, watcherCtx, SYNCHRONOUS_MARKER, sc);
+    } else {
+        rc=zoo_awget(zh, path, watcher, watcherCtx, SYNCHRONOUS_MARKER, sc);
+    }
     if(rc==ZOK){
         wait_sync_completion(sc);
         rc = sc->rc;
@@ -5454,16 +5912,30 @@ int zoo_wget(zhandle_t *zh, const char *path,
     return rc;
 }
 
+int zoo_wget(zhandle_t *zh, const char *path,
+        watcher_fn watcher, void* watcherCtx,
+        char *buffer, int* buffer_len, struct Stat *stat)
+{
+    return wget_sync(zh, 0, path, watcher, watcherCtx, buffer, buffer_len,
+            stat);
+}
+
 int zoo_getconfig(zhandle_t *zh, int watch, char *buffer,
         int* buffer_len, struct Stat *stat)
 {
-    return zoo_wget(zh,ZOO_CONFIG_NODE,watch?zh->watcher:0,zh->context, buffer,buffer_len,stat);
+    return zoo_wgetconfig(zh,watch?zh->watcher:0,zh->context, buffer,buffer_len,stat);
 }
 
+/*
+ * Cluster configuration is not in the chroot namespace. This function
+ * uses the asynchronous configuration call so that the synchronous and
+ * asynchronous APIs will both read the same configuration node.
+ */
 int zoo_wgetconfig(zhandle_t *zh, watcher_fn watcher, void* watcherCtx,
        char *buffer, int* buffer_len, struct Stat *stat)
 {
-   return zoo_wget(zh, ZOO_CONFIG_NODE, watcher, watcherCtx, buffer, buffer_len, stat);
+    return wget_sync(zh, 1, NULL, watcher, watcherCtx, buffer, buffer_len,
+            stat);
 }
 
 
@@ -5661,7 +6133,9 @@ static int remove_watches(
 
     rc = aremove_watches(zh, path, wtype, watcher, wctx, local,
                               SYNCHRONOUS_MARKER, sc, all);
-    if (rc == ZOK) {
+    /* A local removal is complete when aremove_watches returns. No reply
+     * comes, so the caller does not wait. */
+    if (rc == ZOK && !local) {
         wait_sync_completion(sc);
         rc = sc->rc;
     }
@@ -5704,14 +6178,14 @@ int zoo_remove_all_watches(
 
 int zoo_aremove_watches(zhandle_t *zh, const char *path, ZooWatcherType wtype,
         watcher_fn watcher, void *watcherCtx, int local,
-        void_completion_t *completion, const void *data)
+        void_completion_t completion, const void *data)
 {
     return aremove_watches(
         zh, path, wtype, watcher, watcherCtx, local, completion, data, 0);
 }
 
 int zoo_aremove_all_watches(zhandle_t *zh, const char *path,
-        ZooWatcherType wtype, int local, void_completion_t *completion,
+        ZooWatcherType wtype, int local, void_completion_t completion,
         const void *data)
 {
     return aremove_watches(
