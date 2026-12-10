@@ -16,7 +16,7 @@
 
 cmake_minimum_required(VERSION 3.5)
 
-project(zookeeper VERSION 3.10.0)
+project(zookeeper VERSION 3.11.0)
 set(email user@zookeeper.apache.org)
 set(description "zookeeper C client")
 
@@ -249,16 +249,19 @@ set(test_sources
   tests/ThreadingUtil.cc
   tests/TestZookeeperInit.cc
   tests/TestZookeeperClose.cc
+  tests/TestAuthCompletion.cc
   tests/TestSASLAuth.cc
   tests/TestReconfig.cc
   tests/TestReconfigServer.cc
   tests/TestClientRetry.cc
   tests/TestOperations.cc
   tests/TestMulti.cc
+  tests/TestMultiFailure.cc
   tests/TestWatchers.cc
   tests/TestClient.cc
   tests/ZooKeeperQuorumServer.cc
   tests/TestReadOnlyClient.cc
+  tests/TestXid.cc
   tests/TestLogClientEnv.cc)
 
 if(WANT_SYNCAPI)
