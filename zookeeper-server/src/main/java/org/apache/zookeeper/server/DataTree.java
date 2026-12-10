@@ -21,9 +21,11 @@ package org.apache.zookeeper.server;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -96,6 +98,11 @@ import org.slf4j.LoggerFactory;
 public class DataTree {
 
     private static final Logger LOG = LoggerFactory.getLogger(DataTree.class);
+
+    // Deny watch delivery to ordinary sessions when a node's ACL is unknown.
+    // checkACL treats null and empty ACLs as unrestricted. Public for tests.
+    public static final List<ACL> NO_PERMISSIONS_ACL =
+        Collections.singletonList(new ACL(0, ZooDefs.Ids.ANYONE_ID_UNSAFE));
 
     private final RateLogger RATE_LOGGER = new RateLogger(LOG, 15 * 60 * 1000);
 
@@ -442,24 +449,26 @@ public class DataTree {
         }
         List<ACL> parentAcl;
         synchronized (parent) {
-            parentAcl = getACL(parent);
+            parentAcl = getACLForWatchTrigger(parent, parentName);
 
-            // Add the ACL to ACL cache first, to avoid the ACL not being
-            // created race condition during fuzzy snapshot sync.
-            //
-            // This is the simplest fix, which may add ACL reference count
-            // again if it's already counted in the ACL map of fuzzy
-            // snapshot, which might also happen for deleteNode txn, but
-            // at least it won't cause the ACL not exist issue.
-            //
-            // Later we can audit and delete all non-referenced ACLs from
-            // ACL map when loading the snapshot/txns from disk, like what
-            // we did for the global sessions.
-            Long acls = aclCache.convertAcls(acl);
+            // Intern the ACL before checking whether the node exists: a fuzzy
+            // snapshot can contain the node but omit its ACL (ZOOKEEPER-3306).
+            Long aclId = aclCache.convertAcls(acl);
 
             DataNode existingChild = nodes.get(path);
             if (existingChild != null) {
-                existingChild.acl = acls;
+                // Use the ACL value from the txn; snapshot ids are server-local
+                // and may not resolve. Release the node's old reference to balance
+                // convertAcls, including when both ids are equal.
+                synchronized (existingChild) {
+                    Long previousAcl = existingChild.acl;
+                    existingChild.acl = aclId;
+                    aclCache.removeUsage(previousAcl);
+                    if (!aclId.equals(previousAcl)) {
+                        LOG.info("ACL reference of existing node {} changed from {} to {} while applying a create txn",
+                            path, previousAcl, aclId);
+                    }
+                }
                 throw new NodeExistsException();
             }
 
@@ -477,7 +486,7 @@ public class DataTree {
                 parent.stat.setCversion(parentCVersion);
                 parent.stat.setPzxid(zxid);
             }
-            DataNode child = new DataNode(data, acls, stat);
+            DataNode child = new DataNode(data, aclId, stat);
             parent.addChild(childName);
             nodes.postChange(parentName, parent);
             nodeDataSize.addAndGet(getNodeSize(path, child.data));
@@ -500,14 +509,25 @@ public class DataTree {
         }
         // now check if its one of the zookeeper node child
         if (parentName.startsWith(quotaZookeeper)) {
-            // now check if it's the limit node
-            if (Quotas.limitNode.equals(childName)) {
-                // this is the limit node
-                // get the parent and add it to the trie
-                pTrie.addPath(Quotas.trimQuotaPath(parentName));
-            }
-            if (Quotas.statNode.equals(childName)) {
-                updateQuotaForPath(Quotas.trimQuotaPath(parentName));
+            boolean isLimitNode = Quotas.limitNode.equals(childName);
+            boolean isStatNode = Quotas.statNode.equals(childName);
+            if (isLimitNode || isStatNode) {
+                // The quota namespace between /zookeeper/quota and the
+                // limit/stat node must be non-empty. A limit/stat node created
+                // directly under /zookeeper/quota trims to "", and
+                // PathTrie.addPath("") throws, killing the SyncRequestProcessor
+                // critical thread on the apply path (and unbootable on replay).
+                String quotaPrefix = Quotas.trimQuotaPath(parentName);
+                if (quotaPrefix.isEmpty()) {
+                    LOG.warn("Ignoring quota {} node with empty namespace under {}",
+                            isLimitNode ? "limit" : "stat", parentName);
+                } else if (isLimitNode) {
+                    // this is the limit node
+                    // get the parent and add it to the trie
+                    pTrie.addPath(quotaPrefix);
+                } else {
+                    updateQuotaForPath(quotaPrefix);
+                }
             }
         }
 
@@ -563,7 +583,7 @@ public class DataTree {
         List<ACL> acl;
         nodes.remove(path);
         synchronized (node) {
-            acl = getACL(node);
+            acl = getACLForWatchTrigger(node, path);
             aclCache.removeUsage(node.acl);
             nodeDataSize.addAndGet(-getNodeSize(path, node.data));
         }
@@ -573,7 +593,7 @@ public class DataTree {
         // separate patch.
         List<ACL> parentAcl;
         synchronized (parent) {
-            parentAcl = getACL(parent);
+            parentAcl = getACLForWatchTrigger(parent, parentName);
             long owner = node.stat.getEphemeralOwner();
             EphemeralType ephemeralType = EphemeralType.get(owner);
             if (ephemeralType == EphemeralType.CONTAINER) {
@@ -591,10 +611,19 @@ public class DataTree {
             }
         }
 
-        if (parentName.startsWith(procZookeeper) && Quotas.limitNode.equals(childName)) {
-            // delete the node in the trie.
-            // we need to update the trie as well
-            pTrie.deletePath(Quotas.trimQuotaPath(parentName));
+        // Only limit nodes actually under /zookeeper/quota are ever registered
+        // in the path trie (createNode uses the same prefix). Mirror that prefix
+        // here — using the wider /zookeeper prefix let a stray zookeeper_limits
+        // node elsewhere under /zookeeper reach trimQuotaPath and throw
+        // StringIndexOutOfBoundsException on the apply path. The empty-namespace
+        // case (node directly under /zookeeper/quota) is skipped too, since
+        // deletePath("") would likewise throw.
+        if (parentName.startsWith(quotaZookeeper) && Quotas.limitNode.equals(childName)) {
+            String quotaPrefix = Quotas.trimQuotaPath(parentName);
+            if (!quotaPrefix.isEmpty()) {
+                // delete the node in the trie; we need to update the trie as well
+                pTrie.deletePath(quotaPrefix);
+            }
         }
 
         // also check to update the quotas for this node
@@ -636,7 +665,7 @@ public class DataTree {
         List<ACL> acl;
         byte[] lastData;
         synchronized (n) {
-            acl = getACL(n);
+            acl = getACLForWatchTrigger(n, path);
             lastData = n.data;
             nodes.preChange(path, n);
             n.data = data;
@@ -791,6 +820,27 @@ public class DataTree {
         synchronized (node) {
             return aclCache.convertLong(node.acl);
         }
+    }
+
+    /**
+     * Returns the ACL for filtering a node's watch events. A node loaded from a
+     * fuzzy snapshot can reference an ACL id that is missing from the cache
+     * until replay repairs it. In that case this returns
+     * {@link #NO_PERMISSIONS_ACL} instead of throwing, so replay can continue.
+     */
+    private List<ACL> getACLForWatchTrigger(DataNode node, String path) {
+        Long aclId;
+        List<ACL> acls;
+        synchronized (node) {
+            aclId = node.acl;
+            acls = aclCache.convertLongIfCached(aclId);
+        }
+        if (acls != null) {
+            return acls;
+        }
+        LOG.info("ACL id {} of {} is not in the ACL cache; filtering its watch events as unreadable",
+            aclId, path);
+        return NO_PERMISSIONS_ACL;
     }
 
     public int aclCacheSize() {
@@ -1261,8 +1311,15 @@ public class DataTree {
                 // get the real node and update
                 // the count and the bytes
                 String realPath = path.substring(Quotas.quotaZookeeper.length(), path.indexOf(endString));
-                updateQuotaForPath(realPath);
-                this.pTrie.addPath(realPath);
+                // A limit node directly under /zookeeper/quota yields an empty
+                // realPath; pTrie.addPath("") throws and aborts startup while
+                // rebuilding the trie from a snapshot. Skip such stray nodes.
+                if (!realPath.isEmpty()) {
+                    updateQuotaForPath(realPath);
+                    this.pTrie.addPath(realPath);
+                } else {
+                    LOG.warn("Ignoring quota limit node with empty namespace: {}", path);
+                }
             }
             return;
         }
@@ -1292,29 +1349,44 @@ public class DataTree {
      * @throws IOException
      */
     void serializeNode(OutputArchive oa, StringBuilder path) throws IOException {
-        String pathString = path.toString();
-        DataNode node = getNode(pathString);
-        if (node == null) {
-            return;
-        }
-        String[] children;
-        DataNode nodeCopy;
-        synchronized (node) {
-            StatPersisted statCopy = new StatPersisted();
-            statCopy.copyFrom(node.stat);
-            //we do not need to make a copy of node.data because the contents
-            //are never changed
-            nodeCopy = new DataNode(node.data, node.acl, statCopy);
-            children = node.getChildren().toArray(new String[0]);
-        }
-        serializeNodeData(oa, pathString, nodeCopy);
-        path.append('/');
-        int off = path.length();
-        for (String child : children) {
-            // Since this is single buffer being reused, we need to truncate the previous bytes of string.
-            path.delete(off, Integer.MAX_VALUE);
-            path.append(child);
-            serializeNode(oa, path);
+        // Iterative, explicit-stack pre-order traversal of the subtree rooted
+        // at `path`. This was previously written as recursion with one frame
+        // per znode level, which does not scale to very deep trees; walking the
+        // tree with a heap-allocated stack removes the dependency on tree depth.
+        //
+        // The traversal order (pre-order, children in the same order as
+        // before), the per-node locking, and the emitted records are unchanged,
+        // so the produced snapshot bytes are identical and the on-disk format is
+        // unchanged. The explicit stack holds at most the unvisited frontier of
+        // the tree (a single entry for a chain), all of which the in-memory
+        // DataTree already holds.
+        Deque<String> pathStack = new ArrayDeque<>();
+        pathStack.push(path.toString());
+        while (!pathStack.isEmpty()) {
+            String pathString = pathStack.pop();
+            DataNode node = getNode(pathString);
+            if (node == null) {
+                continue;
+            }
+            String[] children;
+            DataNode nodeCopy;
+            synchronized (node) {
+                StatPersisted statCopy = new StatPersisted();
+                statCopy.copyFrom(node.stat);
+                //we do not need to make a copy of node.data because the contents
+                //are never changed
+                nodeCopy = new DataNode(node.data, node.acl, statCopy);
+                children = node.getChildren().toArray(new String[0]);
+            }
+            // Called outside the node lock: writeRecord can block and holding
+            // the lock would stall writers (ZOOKEEPER-2201).
+            serializeNodeData(oa, pathString, nodeCopy);
+            // Push children in reverse so that, popped from this LIFO stack,
+            // they are visited in the same order as the previous recursion.
+            String childPathPrefix = pathString + "/";
+            for (int i = children.length - 1; i >= 0; i--) {
+                pathStack.push(childPathPrefix + children[i]);
+            }
         }
     }
 
@@ -1520,9 +1592,9 @@ public class DataTree {
         for (String path : dataWatches) {
             DataNode node = getNode(path);
             if (node == null) {
-                watcher.process(new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path), null);
             } else if (node.stat.getMzxid() > relativeZxid) {
-                watcher.process(new WatchedEvent(EventType.NodeDataChanged, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeDataChanged, KeeperState.SyncConnected, path), new ArrayList<>(getACL(node)));
             } else {
                 this.dataWatches.addWatch(path, watcher);
             }
@@ -1530,7 +1602,7 @@ public class DataTree {
         for (String path : existWatches) {
             DataNode node = getNode(path);
             if (node != null) {
-                watcher.process(new WatchedEvent(EventType.NodeCreated, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeCreated, KeeperState.SyncConnected, path), new ArrayList<>(getACL(node)));
             } else {
                 this.dataWatches.addWatch(path, watcher);
             }
@@ -1538,9 +1610,9 @@ public class DataTree {
         for (String path : childWatches) {
             DataNode node = getNode(path);
             if (node == null) {
-                watcher.process(new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path), null);
             } else if (node.stat.getPzxid() > relativeZxid) {
-                watcher.process(new WatchedEvent(EventType.NodeChildrenChanged, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeChildrenChanged, KeeperState.SyncConnected, path), new ArrayList<>(getACL(node)));
             } else {
                 this.childWatches.addWatch(path, watcher);
             }
@@ -1551,6 +1623,18 @@ public class DataTree {
         }
         for (String path : persistentRecursiveWatches) {
             this.dataWatches.addWatch(path, watcher, WatcherMode.PERSISTENT_RECURSIVE);
+        }
+    }
+
+    /**
+     * Route replayed events through the ACL-aware overload so they get the same
+     * READ check as WatchManager.triggerWatch; acl is null for a deleted node.
+     */
+    private void processWatchEvent(Watcher watcher, WatchedEvent event, List<ACL> acl) {
+        if (watcher instanceof ServerWatcher) {
+            ((ServerWatcher) watcher).process(event, acl);
+        } else {
+            watcher.process(event);
         }
     }
 

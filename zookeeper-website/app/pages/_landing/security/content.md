@@ -60,6 +60,16 @@ The following are **not** in scope for private disclosure:
 
 ## Vulnerability reports
 
+- [CVE-2026-115448](#cve-2026-115448)
+- [CVE-2026-100302](#cve-2026-100302)
+- [CVE-2026-100300](#cve-2026-100300)
+- [CVE-2026-100252](#cve-2026-100252)
+- [CVE-2026-100235](#cve-2026-100235)
+- [CVE-2026-84501](#cve-2026-84501)
+- [CVE-2026-84439](#cve-2026-84439)
+- [CVE-2026-79993](#cve-2026-79993)
+- [CVE-2026-59969](#cve-2026-59969)
+- [CVE-2026-59739](#cve-2026-59739)
 - [CVE-2026-24308](#cve-2026-24308)
 - [CVE-2026-24281](#cve-2026-24281)
 - [CVE-2025-58457](#cve-2025-58457)
@@ -70,6 +80,286 @@ The following are **not** in scope for private disclosure:
 - [CVE-2018-8012](#cve-2018-8012)
 - [CVE-2017-5637](#cve-2017-5637)
 - [CVE-2016-5017](#cve-2016-5017)
+
+---
+
+### CVE-2026-115448
+
+**Unbounded recursion in snapshot serialization allows a client to render the server unrecoverable**
+
+**Severity:**
+CVSS 4.0: 8.7 (high) CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N
+
+**Affected versions:**
+
+- Apache ZooKeeper 3.9.0 through 3.9.7
+- Apache ZooKeeper 3.8.0 through 3.8.8
+
+**Description:**
+
+Uncontrolled recursion in Apache ZooKeeper. The server serializes its data tree to a snapshot by recursing one stack frame
+per znode level, with no depth bound. A client permitted to create znodes (the default root ACL is open) can build a
+chain of nested znodes deep enough that taking a snapshot exhausts the JVM stack and kills the snapshot thread; sizes
+stay within jute.maxbuffer, so existing limits do not prevent it. This is a denial of service that becomes persistent:
+on restart the server rebuilds the deep tree from its transaction log and fails again while taking the startup snapshot,
+so it does not return to service, and recovery can entail data loss. The same log affects a leader and its followers, so
+it can spread across an ensemble.
+
+This issue affects Apache ZooKeeper 3.8.0 through 3.8.7 and 3.9.0 through 3.9.6. Users are recommended to upgrade to 3.8.8
+or 3.9.7, which fix the issue. As a workaround, use ACLs and authentication to restrict znode creation rather than relying
+on the default open root ACL.
+
+This issue is being tracked as ZOOKEEPER-5097
+
+**Credit:**
+
+- Sai Sreewathsa Kovalluri, Shon Babu, and Kannan K of Innspark Solutions (https://innspark.in/) (reporter)
+- Prasath Jayasundar & PayPal Cyber Security Team (reporter)
+
+**References:**
+
+- https://www.cve.org/CVERecord?id=CVE-2026-115448
+- https://issues.apache.org/jira/browse/ZOOKEEPER-5097
+
+---
+
+### CVE-2026-100302
+
+**Denial of service through unbounded memory allocation in multiRead request handling**
+
+**Severity:** important
+CVSS 4.0: 7.1 (high) CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N
+
+**Affected versions:**
+
+- Apache ZooKeeper 3.9.0 through 3.9.6
+- Apache ZooKeeper 3.8.0 through 3.8.7
+
+**Description:**
+
+Allocation of Resources Without Limits or Throttling in the multiRead request handler of Apache ZooKeeper allows a remote attacker to crash the server (denial of service) with a single small request.
+
+The multiRead handler places no limit on the number of bundled read operations or on the cumulative size of the response it builds in memory. Because each operation's result is fully materialized and retained before serialization, a request that is small on the wire — within the jute.maxbuffer limit — but that references a large znode many times can force the server to allocate far more heap than the request size implies, exhausting the JVM heap and terminating the server with an OutOfMemoryError. Neither jute.maxbuffer nor largeRequestMaxBytes prevents this, as both bound only the inbound request, not the response.
+
+This issue affects Apache ZooKeeper from 3.7.0 through 3.9.6. Users are recommended to upgrade to version 3.9.7, which enforces configurable limits on the multiRead operation count and cumulative response size.
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-100302
+
+---
+
+### CVE-2026-100300
+
+**Unauthenticated persistent denial of service via unvalidated quota-node data and paths crashing the transaction-apply thread**
+
+**Severity:** important
+CVSS 4.0: 8.7 (high) CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N
+
+**Affected versions:**
+
+- Apache ZooKeeper 3.9.0 through 3.9.6
+- Apache ZooKeeper 3.8.0 through 3.8.7
+
+**Description:**
+
+Improper handling of exceptional conditions in the quota subsystem of Apache ZooKeeper allows an attacker able to write
+under the /zookeeper/quota subtree — unauthenticated on default deployments, where that subtree is world-writable — to
+crash the server's critical request-processing thread and render the on-disk data directory permanently unbootable.
+
+This issue affects Apache ZooKeeper up to and including 3.9.6. Users are recommended to upgrade to version 3.8.8 or 3.9.7,
+which fixes the issue.
+
+**Credit:** cunyi li <xiaoheihei1107@gmail.com> (reporter)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-100300
+
+---
+
+### CVE-2026-100252
+
+**SASL authorization bypass on the client port through a client-supplied authorization ID**
+
+**Severity:** important
+CVSS 4.0: 8.6 (high) CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N
+
+**Affected versions:**
+
+- Apache ZooKeeper 3.9.0 through 3.9.6
+- Apache ZooKeeper 3.8.0 through 3.8.7
+
+**Description:**
+
+Improper Authorization vulnerability in Apache ZooKeeper.
+
+When SASL authentication is enabled on the client port, the server's SASL callback handler grants every authorization
+identity (authzid) that a client requests, without checking it against the principal the client authenticated as. The
+server then tries to replace the requested identity with a canonical form of the authenticated principal, derived from
+the zookeeper.security.auth_to_local rules. If no rule applies to the principal, canonicalization fails and the error is
+only logged. The client-requested authzid then becomes the session's SASL identity for all ACL checks.
+
+An authenticated client whose principal is not covered by the auth_to_local rules can therefore claim any SASL identity.
+With the default rules, this includes any Kerberos principal from a realm other than the server's default realm, such as
+a principal from a cross-realm trusted realm. The client then gets the permissions granted to that identity in sasl ACLs.
+If the requested identity matches a configured zookeeper.superUser, it gets superuser access to the whole data tree.
+
+Users are recommended to upgrade to version 3.8.8 or 3.9.7, which fixes the issue.
+
+**Credit:**
+
+- cunyi li <xiaoheihei1107@gmail.com> (reporter)
+- Prasath Jayasundar & PayPal Cyber Security Team (reporter)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-100252
+
+---
+
+### CVE-2026-100235
+
+**ACL enforcement bypass allows unauthorized operations to commit after an ACL revocation**
+
+**Severity:** moderate
+CVSS 4.0: 6.0 (medium) CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:N/VI:H/VA:N/SC:N/SI:N/SA:N
+
+**Affected versions:**
+
+- Apache ZooKeeper 3.9.0 through 3.9.6
+- Apache ZooKeeper 3.8.0 through 3.8.7
+
+**Description:**
+
+Incorrect authorization due to a time-of-check to time-of-use (TOCTOU) race condition in the setACL request handling of
+Apache ZooKeeper.
+
+When a node's ACL is changed via setACL, the pending change is not published to the server's outstanding change record
+for that node. Any request that is prepared (and authorized) after the setACL is submitted but before it commits is therefore
+checked against the previous, pre-revocation ACL, yet is applied to the data tree after the ACL change has taken effect.
+A client that currently holds a permission can use this window to perform operations requiring that permission through
+and after its revocation — for example, committing writes or deletes after losing write access, or re-granting itself full
+permissions, which persistently defeats the revocation. In deployments transitioning from the default OPEN_ACL_UNSAFE ACL
+to a restrictive ACL, any unauthenticated client can exploit this during the transition.
+
+This issue affects Apache ZooKeeper up to and including 3.9.6. Users are recommended to upgrade to version 3.8.8 or 3.9.7,
+which fixes the issue.
+
+**Credit:** cunyi li <xiaoheihei1107@gmail.com> (reporter)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-100235
+
+---
+
+### CVE-2026-84501
+
+**Operational log forgery via newline injection in EnsembleAuthenticationProvider**
+
+**Severity:** moderate
+
+**Affected versions:**
+
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.9.0 through 3.9.5
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.8.0 through 3.8.6
+
+**Description:**
+
+An unauthenticated attacker can inject arbitrary fake log lines into Apache ZooKeeper's operational log by sending a crafted add_auth("ensemble", ...) request containing newline characters (\n). When the ensemble name doesn't match, EnsembleAuthenticationProvider.handleAuthentication() logs the raw, unsanitized name via LOG.warn(). Because SLF4J's {} placeholder preserves embedded newlines, the attacker can forge complete log entries — with arbitrary timestamps, log levels, class names, and messages — that are visually indistinguishable from genuine ZooKeeper log output.
+
+Users are recommended to upgrade to version 3.8.7 or 3.9.6, which fixes the issue.
+
+**Credit:** Youlong Chen Institute of Computing Technology <chenyoulong20g@ict.ac.cn> (finder)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-84501
+
+---
+
+### CVE-2026-84439
+
+**Audit log injection via unsanitized output from multiple sources**
+
+**Severity:** important
+
+**Affected versions:**
+
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.9.0 through 3.9.5
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.8.0 through 3.8.6
+
+**Description:**
+
+When audit logging is enabled (zookeeper.audit.enable=true), an unauthenticated attacker can inject arbitrary fields into Apache ZooKeeper's audit log by sending a digest authentication request with tab characters (\t) embedded in the username. Because the audit log uses tab-separated key=value format, the injected tabs are parsed as legitimate field separators, allowing the attacker to spoof audit results (e.g., injecting result=success), forge operation types, and corrupt forensic evidence.
+
+A log injection vulnerability in Apache ZooKeeper allows a client that can call setACL to inject forged key-value fields into zookeeper_audit.log. When audit logging is enabled, the server serializes attacker-controlled digest ACL ids into the acl= audit field without escaping tab characters. Because audit events are emitted as tab-separated key=value records, a crafted ACL id can make one successful setAcl event appear to contain forged fields such as operation=delete and znode=/forged. This undermines the integrity of downstream audit parsing, alerting, and incident response.
+
+Users are recommended to upgrade to version 3.9.6 or 3.8.7, which fixes the issue.
+
+**Credit:** Youlong Chen Institute of Computing Technology <chenyoulong20g@ict.ac.cn> (reporter)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-84439
+
+---
+
+### CVE-2026-79993
+
+**Missing ACL check on deleteContainer opcode allows unauthorized deletion of any empty persistent/container znode**
+
+**Severity:** critical
+
+**Affected versions:**
+
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.9.0 through 3.9.5
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.8.0 through 3.8.6
+
+**Description:**
+
+The `deleteContainer` opcode (0x14/20) is processed without verifying the caller's ACL permissions, allowing any authenticated client to delete specific znodes in the data tree regardless of the ACL restrictions on the znode or its parent. This opcode is considered internal-only and the official client doesn't have API for it, but a client that can open a plain TCP session on the ZooKeeper client port (2181 by default) - with NO authentication and NO ACL permissions - can delete any empty persistent znode (including regular persistent nodes, container nodes, and TTL nodes) by issuing the raw protocol OpCode deleteContainer (20). The deleteContainer request path completely skips both the session check and the DELETE ACL check that are enforced by the regular delete (OpCode 2) path. This is an authorization bypass / ACL enforcement bug.
+
+Users are recommended to upgrade to version 3.9.6 or 3.8.7, which fixes the issue.
+
+**Credit:** K <sec-reports@outlook.com> (reporter), z f <tinkerzf@gmail.com> (reporter), 布豪 <1958304602@qq.com> (finder)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-79993
+
+---
+
+### CVE-2026-59969
+
+**Improper validation of certificate with host mismatch in FIPS mode**
+
+**Severity:** important
+
+**Affected versions:**
+
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.9.0 through 3.9.5
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.8.0 through 3.8.6
+
+**Description:**
+
+Apache ZooKeeper quorum TLS fails to enforce peer hostname verification in FIPS-mode deployments. When sslQuorum=true, zookeeper.fips-mode=true, ssl.quorum.hostnameVerification=true, and ssl.quorum.clientHostnameVerification=true are enabled, the Java SSLSocket quorum path accepts a CA-trusted peer certificate whose SAN does not match the connected host. A malicious or misissued peer certificate can therefore join quorum traffic, participate in leader election, and enter replication flows.
+
+Users are recommended to upgrade to version 3.8.7 or 3.9.6, which fixes the issue.
+
+**Credit:** Erichen <chenyoulong20g@ict.ac.cn> (reporter)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-59969
+
+---
+
+### CVE-2026-59739
+
+**Information disclosure via SetWatches reconnect replay**
+
+**Severity:** critical
+
+**Affected versions:**
+
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.9.0 through 3.9.5
+- Apache ZooKeeper (org.apache.zookeeper:zookeeper) 3.8.0 through 3.8.6
+
+**Description:**
+
+Information disclosure via SetWatches reconnect replay in Apache ZooKeeper due to missing ACL check. An attacker can discover ACL-restricted paths by registering exists-watches on non-existent paths, then reconnecting after the paths are created with restricted ACLs. Issue is caused by incomplete fix for CVE-2024-23944 (ZOOKEEPER-4799). The fix added ACL checking to WatchManager.triggerWatch(). However, DataTree.setWatches() — the SetWatches/SetWatches2 reconnect replay handler — still calls watcher.process(event) with null ACL, bypassing the check entirely. It's important to note that only the path is exposed by this vulnerability, not the data of znode, but since znode path can contain sensitive information like user name or login ID, this issue is potentially critical.
+
+Users are recommended to upgrade to version 3.9.6, 3.8.7 which fixes the issue.
+
+**Credit:** NGUYEN HONG QUAN <hongquanvp11@gmail.com> (reporter), n0mi1k <nomilksec@gmail.com> (reporter)
+
+**References:** https://www.cve.org/CVERecord?id=CVE-2026-59739
 
 ---
 

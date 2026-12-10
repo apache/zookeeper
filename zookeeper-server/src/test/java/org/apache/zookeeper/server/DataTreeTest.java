@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -46,17 +47,21 @@ import org.apache.jute.BinaryInputArchive;
 import org.apache.jute.BinaryOutputArchive;
 import org.apache.jute.InputArchive;
 import org.apache.jute.Record;
+import org.apache.zookeeper.KeeperException.NoAuthException;
 import org.apache.zookeeper.KeeperException.NoNodeException;
 import org.apache.zookeeper.KeeperException.NodeExistsException;
 import org.apache.zookeeper.Quotas;
+import org.apache.zookeeper.StatsTrack;
 import org.apache.zookeeper.ZKTestCase;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.common.PathTrie;
+import org.apache.zookeeper.data.Id;
 import org.apache.zookeeper.data.Stat;
 import org.apache.zookeeper.metrics.MetricsUtils;
 import org.apache.zookeeper.server.watch.WatchManager;
 import org.apache.zookeeper.server.watch.WatchRegistration;
 import org.apache.zookeeper.txn.CreateTxn;
+import org.apache.zookeeper.txn.DeleteTxn;
 import org.apache.zookeeper.txn.TxnHeader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -477,6 +482,47 @@ public class DataTreeTest extends ZKTestCase {
         assertTrue(ranTestCase.get(), "Didn't find the expected node");
     }
 
+    /**
+     * Snapshot serialization must not depend on tree depth. This builds a very
+     * deep znode chain and serializes it on a thread with a small (512 KiB)
+     * stack, so the test is independent of the runner's default -Xss, then
+     * checks the result round-trips back to an equivalent tree.
+     */
+    @Test
+    @Timeout(value = 120)
+    public void testSerializeDeepTree() throws Exception {
+        final int depth = 4000;
+        final DataTree tree = new DataTree();
+        final StringBuilder path = new StringBuilder();
+        for (int i = 0; i < depth; i++) {
+            path.append("/a");
+            tree.createNode(path.toString(), new byte[0], ZooDefs.Ids.OPEN_ACL_UNSAFE, -1L, i + 1, i + 1, 1);
+        }
+
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        final BinaryOutputArchive oa = BinaryOutputArchive.getArchive(baos);
+        final Throwable[] failure = new Throwable[1];
+        final Thread serializer = new Thread(null, () -> {
+            try {
+                tree.serialize(oa, "tree");
+            } catch (Throwable t) {
+                failure[0] = t;
+            }
+        }, "deep-tree-serializer", 512 * 1024L);
+        serializer.start();
+        serializer.join();
+
+        assertNull(failure[0], "serialize() must not fail on a deep tree");
+
+        // The produced bytes must load back into an equivalent tree.
+        final DataTree restored = new DataTree();
+        final BinaryInputArchive ia =
+            BinaryInputArchive.getArchive(new ByteArrayInputStream(baos.toByteArray()));
+        restored.deserialize(ia, "tree");
+        assertNotNull(restored.getNode(path.toString()),
+            "the deepest node must survive a serialize/deserialize round-trip");
+    }
+
     @Test
     @Timeout(value = 60)
     public void testReconfigACLClearOnDeserialize() throws Exception {
@@ -707,6 +753,49 @@ public class DataTreeTest extends ZKTestCase {
         dt.createNode("/the_parent/the_child", new byte[0], ZooDefs.Ids.CREATOR_ALL_ACL, -1, 2, 2, 2);
     }
 
+    /**
+     * Applying a create txn to an existing node (routine when replay overlaps
+     * a fuzzy snapshot, e.g. after a restart or SNAP sync) must keep the ACL
+     * reference counts exact, so that unused ACLs are garbage collected and
+     * the cache does not grow until the next reload.
+     *
+     * See ZOOKEEPER-4689.
+     */
+    @Test
+    public void testCreateTxnReplayOnExistingNodeKeepsAclRefCountExact() throws Exception {
+        DataTree dt = new DataTree();
+        int baseline = dt.aclCacheSize();
+
+        TxnHeader hdr = new TxnHeader(1, 2, 2, 2, ZooDefs.OpCode.create);
+        Record txn = new CreateTxn("/x", new byte[0], ZooDefs.Ids.CREATOR_ALL_ACL, false, -1);
+        dt.processTxn(hdr, txn);
+        // Duplicate apply of the same create txn hits the node-exists branch.
+        dt.processTxn(hdr, txn);
+        assertEquals(baseline + 1, dt.aclCacheSize());
+
+        TxnHeader deleteHdr = new TxnHeader(1, 2, 3, 2, ZooDefs.OpCode.delete);
+        Record deleteTxn = new DeleteTxn("/x");
+        dt.processTxn(deleteHdr, deleteTxn);
+        // The ACL is no longer referenced by any node, so it must have been
+        // garbage collected.
+        assertEquals(baseline, dt.aclCacheSize());
+    }
+
+    /**
+     * The ACL used to filter watch events of a node whose ACL is unknown must
+     * deny READ to ordinary sessions. Null or an empty ACL would not, because
+     * checkACL treats both as unrestricted.
+     *
+     * See ZOOKEEPER-4689.
+     */
+    @Test
+    public void testNoPermissionsAclDeniesRead() {
+        ZooKeeperServer zks = new ZooKeeperServer();
+        List<Id> authInfo = Collections.singletonList(new Id("ip", "127.0.0.1"));
+        assertThrows(NoAuthException.class, () ->
+            zks.checkACL(null, DataTree.NO_PERMISSIONS_ACL, ZooDefs.Perms.READ, authInfo, "/x", null));
+    }
+
     private DataTree buildDataTreeForTest() {
         final DataTree dt = new DataTree();
         assertEquals(dt.lastProcessedZxid, 0);
@@ -745,6 +834,123 @@ public class DataTreeTest extends ZKTestCase {
         } finally {
             ZooKeeperServer.setSerializeLastProcessedZxidEnabled(true);
         }
+    }
+
+    /**
+     * Regression test for the quota-stats poisoning crash: malformed data
+     * committed to a {@code zookeeper_stats} node must not throw on the
+     * transaction-apply path (updateQuotaStat), which previously killed the
+     * SyncRequestProcessor critical thread and left the dataDir unbootable.
+     * The node must additionally self-heal into a well-formed value.
+     */
+    @Test
+    @Timeout(value = 60)
+    public void testUpdateQuotaStatSurvivesMalformedStatsData() throws Exception {
+        DataTree dt = new DataTree();
+
+        // register /ns as a quota namespace (limit node create adds it to the trie)
+        dt.createNode("/ns", new byte[0], null, -1, 1, 1, 1);
+        dt.createNode(Quotas.quotaPath("/ns"), null, null, -1, 1, 1, 1);
+        dt.createNode(Quotas.limitPath("/ns"),
+                new StatsTrack("count=10,bytes=1000").getStatsBytes(), null, -1, 1, 1, 1);
+        dt.createNode(Quotas.statPath("/ns"),
+                new StatsTrack().getStatsBytes(), null, -1, 1, 1, 1);
+
+        // poison: commit malformed data to the stats node (as an unauthenticated
+        // setData would). This write is not itself under the quota prefix, so it
+        // stores silently without triggering updateQuotaStat.
+        dt.setData(Quotas.statPath("/ns"), "x".getBytes(), 1, 2, 1);
+        assertEquals("x", new String(dt.getNode(Quotas.statPath("/ns")).data));
+
+        // detonating write: an ordinary create under the namespace re-parses the
+        // poisoned stats node in updateQuotaStat. Must NOT throw.
+        dt.createNode("/ns/child", new byte[3], null, -1, 2, 3, 1);
+
+        // the stats node self-healed into a well-formed StatsTrack value
+        byte[] healed = dt.getNode(Quotas.statPath("/ns")).data;
+        assertTrue(StatsTrack.isValidStatsData(healed),
+                "stats node should be well-formed after recovery, was: " + new String(healed));
+
+        // a further write still succeeds (no lingering poison)
+        dt.setData("/ns/child", new byte[5], 1, 4, 1);
+        assertTrue(StatsTrack.isValidStatsData(dt.getNode(Quotas.statPath("/ns")).data));
+    }
+
+    /**
+     * Companion to the above for a null stats payload (jute length -1): the
+     * byte[] StatsTrack constructor must not NPE on the apply/replay path.
+     */
+    @Test
+    @Timeout(value = 60)
+    public void testUpdateQuotaStatSurvivesNullStatsData() throws Exception {
+        DataTree dt = new DataTree();
+        dt.createNode("/ns", new byte[0], null, -1, 1, 1, 1);
+        dt.createNode(Quotas.quotaPath("/ns"), null, null, -1, 1, 1, 1);
+        dt.createNode(Quotas.limitPath("/ns"),
+                new StatsTrack("count=10,bytes=1000").getStatsBytes(), null, -1, 1, 1, 1);
+        dt.createNode(Quotas.statPath("/ns"),
+                new StatsTrack().getStatsBytes(), null, -1, 1, 1, 1);
+
+        // poison the stats node with a null payload
+        dt.setData(Quotas.statPath("/ns"), null, 1, 2, 1);
+        assertNull(dt.getNode(Quotas.statPath("/ns")).data);
+
+        // detonating write must not NPE in StatsTrack(byte[])
+        dt.createNode("/ns/child", new byte[3], null, -1, 2, 3, 1);
+        assertTrue(StatsTrack.isValidStatsData(dt.getNode(Quotas.statPath("/ns")).data));
+    }
+
+    /**
+     * A quota limit/stat node created directly under /zookeeper/quota trims to
+     * an empty namespace; previously PathTrie.addPath("") (and, on reload,
+     * traverseNode) threw and bricked the server. Creating them must now be a
+     * no-op registration rather than a crash.
+     */
+    @Test
+    @Timeout(value = 60)
+    public void testCreateQuotaNodeWithEmptyNamespaceDoesNotCrash() throws Exception {
+        DataTree dt = new DataTree();
+
+        // limit node directly under /zookeeper/quota (empty namespace)
+        dt.createNode(Quotas.quotaZookeeper + "/" + Quotas.limitNode,
+                new StatsTrack("count=10").getStatsBytes(), null, -1, 1, 1, 1);
+        // stat node variant (updateQuotaForPath(""))
+        dt.createNode(Quotas.quotaZookeeper + "/" + Quotas.statNode,
+                new StatsTrack().getStatsBytes(), null, -1, 1, 2, 1);
+
+        // no bogus empty prefix registered -> ordinary writes keep working
+        dt.createNode("/ok", new byte[1], null, -1, 1, 3, 1);
+        assertNotNull(dt.getNode("/ok"));
+
+        // and the stray limit node can be deleted without crashing the trie
+        dt.deleteNode(Quotas.quotaZookeeper + "/" + Quotas.limitNode, 4);
+        assertNull(dt.getNode(Quotas.quotaZookeeper + "/" + Quotas.limitNode));
+    }
+
+    /**
+     * A {@code zookeeper_limits} node created directly under /zookeeper (a
+     * sibling of /zookeeper/quota, not under it) passes the create-side quota
+     * guard silently, but deleting it previously reached
+     * Quotas.trimQuotaPath("/zookeeper") — substring(16) on a 10-char string —
+     * and threw StringIndexOutOfBoundsException on the apply path, permanently
+     * bricking the dataDir. Neither create nor delete may crash. Empty data.
+     */
+    @Test
+    @Timeout(value = 60)
+    public void testLimitNodeDirectlyUnderZookeeperDoesNotCrash() throws Exception {
+        DataTree dt = new DataTree();
+
+        String strayLimit = Quotas.procZookeeper + "/" + Quotas.limitNode; // /zookeeper/zookeeper_limits
+        dt.createNode(strayLimit, new byte[0], null, -1, 1, 1, 1);
+        assertNotNull(dt.getNode(strayLimit));
+
+        // the detonating delete must not throw
+        dt.deleteNode(strayLimit, 2);
+        assertNull(dt.getNode(strayLimit));
+
+        // server still healthy for ordinary writes
+        dt.createNode("/ok", new byte[1], null, -1, 1, 3, 1);
+        assertNotNull(dt.getNode("/ok"));
     }
 
 }
