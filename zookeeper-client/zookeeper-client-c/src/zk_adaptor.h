@@ -115,7 +115,6 @@ struct sync_completion {
 };
 
 typedef struct _auth_info {
-    int state; /* 0=>inactive, >0 => active */
     char* scheme;
     struct buffer auth;
     void_completion_t completion;
@@ -168,6 +167,7 @@ struct adaptor_threads {
      pthread_mutex_t zh_lock;       // critical section lock
      pthread_mutex_t reconfig_lock; // lock for reconfiguring cluster's ensemble
      pthread_mutex_t watchers_lock; // lock for watcher operations
+     int io_exited;                 // flag indicating IO thread termination
 #ifdef WIN32
      SOCKET self_pipe[2];
 #else
@@ -176,9 +176,21 @@ struct adaptor_threads {
 };
 #endif
 
+/**
+ * Outstanding SetAuth request. The list is a FIFO that matches the order of
+ * frames on the wire. Each reply completes the head entry.
+ */
+typedef struct _auth_request {
+    auth_info *auth;                /* credential carried by this frame */
+    void_completion_t completion;   /* NULL on a reconnect resend */
+    const char *data;
+    struct _auth_request *next;
+} auth_request_t;
+
 /** the auth list for adding auth */
 typedef struct _auth_list_head {
      auth_info *auth;
+     auth_request_t *pending;       /* FIFO of SetAuth frames on the wire */
 #ifdef THREADED
      pthread_mutex_t lock;
 #endif
@@ -253,6 +265,9 @@ struct _zhandle {
      * right before top-level API call returns to the caller */
     int32_t ref_counter;
     volatile int close_requested;
+    /* The next xid for a request on this handle. Each handle has its own
+     * counter, as in the Java client. See get_xid. */
+    volatile int32_t xid;
     void *adaptor_priv;
 
     /* Used for debugging only: non-zero value indicates the time when the zookeeper_process
@@ -312,7 +327,9 @@ int leave_critical(zhandle_t* zh);
 // zhandle object reference counting
 void api_prolog(zhandle_t* zh);
 int api_epilog(zhandle_t *zh, int rc);
-int32_t get_xid();
+/* Returns the next xid for zh. Request xids are always positive, because
+ * the protocol reserves negative xids for control frames. */
+int32_t get_xid(zhandle_t *zh);
 
 // returns the new value of the ref counter
 int32_t inc_ref_counter(zhandle_t* zh,int i);

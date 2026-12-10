@@ -38,11 +38,11 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Properties;
 import org.apache.yetus.audience.InterfaceAudience;
+import org.apache.zookeeper.audit.ZKAuditProvider;
 import org.apache.zookeeper.common.AtomicFileWritingIdiom;
 import org.apache.zookeeper.common.AtomicFileWritingIdiom.OutputStreamStatement;
 import org.apache.zookeeper.common.AtomicFileWritingIdiom.WriterStatement;
 import org.apache.zookeeper.common.ClientX509Util;
-import org.apache.zookeeper.common.ConfigException;
 import org.apache.zookeeper.common.PathUtils;
 import org.apache.zookeeper.common.StringUtils;
 import org.apache.zookeeper.common.Time;
@@ -157,6 +157,18 @@ public class QuorumPeerConfig {
      * JVM Pause Monitor sleep time in ms
      */
     protected long jvmPauseSleepTimeMs = JvmPauseMonitor.SLEEP_TIME_MS_DEFAULT;
+
+    @SuppressWarnings("serial")
+    public static class ConfigException extends org.apache.zookeeper.common.ConfigException {
+
+        public ConfigException(String msg) {
+            super(msg);
+        }
+        public ConfigException(String msg, Exception e) {
+            super(msg, e);
+        }
+
+    }
 
     /**
      * Parse a ZooKeeper configuration file
@@ -379,6 +391,8 @@ public class QuorumPeerConfig {
                 multiAddressReachabilityCheckEnabled = parseBoolean(key, value);
             } else if (key.equals("oraclePath")) {
                 oraclePath = value;
+            } else if (key.equals("audit.impl.class")) {
+                ZKAuditProvider.configureAuditLogger(value);
             } else {
                 System.setProperty("zookeeper." + key, value);
             }
