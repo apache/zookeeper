@@ -22,7 +22,12 @@ import static org.apache.zookeeper.server.DatadirCleanupManager.PurgeTaskStatus.
 import static org.apache.zookeeper.server.DatadirCleanupManager.PurgeTaskStatus.NOT_STARTED;
 import static org.apache.zookeeper.server.DatadirCleanupManager.PurgeTaskStatus.STARTED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import java.io.File;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import org.apache.zookeeper.ZKTestCase;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,7 +36,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 public class DatadirCleanupManagerTest extends ZKTestCase {
 
+    private static final long PURGE_THREAD_JOIN_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(30);
+
     private DatadirCleanupManager purgeMgr;
+    private Thread purgeThread;
     @TempDir
     File tmpDir;
     private File snapDir;
@@ -46,13 +54,19 @@ public class DatadirCleanupManagerTest extends ZKTestCase {
     @Test
     public void testPurgeTask() throws Exception {
         purgeMgr = new DatadirCleanupManager(snapDir, dataLogDir, 3, 1);
+        Set<Thread> oldPurgeThreads = findPurgeThreads();
         purgeMgr.start();
+        Set<Thread> newPurgeThreads = findPurgeThreads();
+        newPurgeThreads.removeAll(oldPurgeThreads);
+        assertEquals(1, newPurgeThreads.size(), "Purge task did not start exactly one timer thread");
+        purgeThread = newPurgeThreads.iterator().next();
         assertEquals(dataLogDir, purgeMgr.getDataLogDir(), "Data log directory is not set as configured");
         assertEquals(snapDir, purgeMgr.getSnapDir(), "Snapshot directory is not set as configured");
         assertEquals(3, purgeMgr.getSnapRetainCount(), "Snapshot retain count is not set as configured");
         assertEquals(STARTED, purgeMgr.getPurgeTaskStatus(), "Purge task is not started");
         purgeMgr.shutdown();
         assertEquals(COMPLETED, purgeMgr.getPurgeTaskStatus(), "Purge task is still running after shutdown");
+        awaitPurgeThreadExit();
     }
 
     @Test
@@ -77,6 +91,30 @@ public class DatadirCleanupManagerTest extends ZKTestCase {
     public void tearDown() throws Exception {
         if (purgeMgr != null) {
             purgeMgr.shutdown();
+        }
+        awaitPurgeThreadExit();
+    }
+
+    /**
+     * Returns the live timer threads of all purge tasks in this JVM.
+     * DatadirCleanupManager gives its timer thread the name "PurgeTask".
+     */
+    private static Set<Thread> findPurgeThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> "PurgeTask".equals(t.getName()))
+                .collect(Collectors.toCollection(HashSet::new));
+    }
+
+    /**
+     * Waits until the purge timer thread stops.
+     * Timer.cancel() does not stop a run that is in progress.
+     * That run can create files in the temporary directory while JUnit deletes it.
+     * After cancel(), the timer thread stops when the current run ends.
+     */
+    private void awaitPurgeThreadExit() throws InterruptedException {
+        if (purgeThread != null) {
+            purgeThread.join(PURGE_THREAD_JOIN_TIMEOUT_MS);
+            assertFalse(purgeThread.isAlive(), "Purge task is still running after shutdown");
         }
     }
 
