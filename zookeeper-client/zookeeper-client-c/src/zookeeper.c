@@ -2837,6 +2837,8 @@ int zookeeper_interest(zhandle_t *zh, socket_t *fd, int *interest,
 #else
             errno = ETIMEDOUT;
 #endif
+            // The error handler closes the socket, so do not return its fd.
+            *fd = -1;
             *interest=0;
             *tv = get_timeval(0);
             return api_epilog(zh,handle_socket_error_msg(zh,

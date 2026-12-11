@@ -308,6 +308,7 @@ public:
         // the next call to zookeeper_interest should return ZOPERATIONTIMEOUT
         rc=zookeeper_interest(zh,&fd,&interest,&tv);
         CPPUNIT_ASSERT_EQUAL((int)ZOPERATIONTIMEOUT,rc);
+        CPPUNIT_ASSERT_EQUAL(-1,fd);
         // make sure the completions have been called
         CPPUNIT_ASSERT_EQUAL((int)ZOPERATIONTIMEOUT,res1.rc_);
         CPPUNIT_ASSERT_EQUAL((int)ZOPERATIONTIMEOUT,res2.rc_);
