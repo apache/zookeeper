@@ -17,13 +17,19 @@
 # under the License.
 #
 
-FROM maven:3.8.8-eclipse-temurin-17-focal
+FROM maven:3.10.2-eclipse-temurin-17-resolute
+
+# The base image has an "ubuntu" user with UID 1000.
+# Remove it, so that run.sh can add the local user with the same UID.
+RUN userdel --remove ubuntu
 
 RUN apt-get update
 RUN apt-get install -y \
   g++ \
+  make \
   cmake \
   autoconf \
+  automake \
   pkg-config \
   libcppunit-dev \
   libtool \
