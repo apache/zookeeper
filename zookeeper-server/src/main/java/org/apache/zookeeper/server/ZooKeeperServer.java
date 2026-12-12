@@ -1232,6 +1232,7 @@ public class ZooKeeperServer implements SessionExpirer, ServerStats.Provider {
                 LOG.info("Blocking request submission while restore is in progress");
                 restoreLatch.await();
             } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
                 LOG.warn("Unexpected interruption", e);
             }
         }
@@ -1250,6 +1251,7 @@ public class ZooKeeperServer implements SessionExpirer, ServerStats.Provider {
                         wait(1000);
                     }
                 } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     LOG.warn("Unexpected interruption", e);
                 }
                 if (requestThrottler == null) {
@@ -1272,6 +1274,7 @@ public class ZooKeeperServer implements SessionExpirer, ServerStats.Provider {
                         wait(1000);
                     }
                 } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     LOG.warn("Unexpected interruption", e);
                 }
                 if (firstProcessor == null || state != State.RUNNING) {
