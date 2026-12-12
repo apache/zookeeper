@@ -76,6 +76,9 @@ public class AddWatchCommand extends CliCommand {
         try {
             zk.addWatch(path, mode);
         } catch (KeeperException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new CliWrapperException(ex);
         }
 

@@ -79,6 +79,9 @@ public class ListQuotaCommand extends CliCommand {
         } catch (KeeperException.NoNodeException ne) {
             err.println("quota for " + path + " does not exist.");
         } catch (KeeperException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new CliWrapperException(ex);
         }
 

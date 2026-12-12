@@ -158,6 +158,9 @@ public class ReconfigCommand extends CliCommand {
                 new StatPrinter(out).print(stat);
             }
         } catch (KeeperException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new CliWrapperException(ex);
         }
         return false;

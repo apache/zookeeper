@@ -71,6 +71,9 @@ public class GetConfigCommand extends CliCommand {
         try {
             data = zk.getConfig(watch, stat);
         } catch (KeeperException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new CliWrapperException(ex);
         }
         data = (data == null) ? "null".getBytes(UTF_8) : data;

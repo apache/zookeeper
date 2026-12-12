@@ -133,6 +133,9 @@ public class CreateCommand extends CliCommand {
             err.println(ex.getMessage());
             throw new CliWrapperException(ex);
         } catch (KeeperException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new CliWrapperException(ex);
         }
         return true;

@@ -103,6 +103,9 @@ public class SetQuotaCommand extends CliCommand {
             } catch (IllegalArgumentException ex) {
                 throw new MalformedPathException(ex.getMessage());
             } catch (KeeperException | InterruptedException ex) {
+                if (ex instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 throw new CliWrapperException(ex);
             }
         } else {
@@ -300,6 +303,9 @@ public class SetQuotaCommand extends CliCommand {
                     LOG.debug("child removed during quota check", ne);
                     return;
                 } catch (InterruptedException | KeeperException e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     e.printStackTrace();
                 }
 

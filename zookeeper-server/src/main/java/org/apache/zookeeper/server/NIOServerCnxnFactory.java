@@ -903,6 +903,7 @@ public class NIOServerCnxnFactory extends ServerCnxnFactory {
                 login.shutdown();
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOG.warn("Ignoring interrupted exception during shutdown", e);
         } catch (Exception e) {
             LOG.warn("Ignoring unexpected exception during shutdown", e);
