@@ -1964,8 +1964,6 @@ public:
       CPPUNIT_ASSERT_EQUAL((int)ZNOWATCHER, rc);
       rc = zoo_remove_all_watches(zk, path, ZWATCHTYPE_ANY, 0);
       CPPUNIT_ASSERT_EQUAL((int)ZNOWATCHER, rc);
-
-      zookeeper_close(zk);
     }
 };
 
