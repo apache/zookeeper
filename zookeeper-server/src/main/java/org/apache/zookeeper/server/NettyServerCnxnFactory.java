@@ -670,44 +670,47 @@ public class NettyServerCnxnFactory extends ServerCnxnFactory {
         }
         LOG.info("shutdown called {}", localAddress);
 
-        x509Util.close();
+        try {
+            x509Util.close();
 
-        if (login != null) {
-            login.shutdown();
-        }
+            if (login != null) {
+                login.shutdown();
+            }
 
-        final EventLoopGroup bossGroup = bootstrap.config().group();
-        final EventLoopGroup workerGroup = bootstrap.config().childGroup();
-        // null if factory never started
-        if (parentChannel != null) {
-            ChannelFuture parentCloseFuture = parentChannel.close();
-            if (bossGroup != null) {
-                parentCloseFuture.addListener(future -> {
+            final EventLoopGroup bossGroup = bootstrap.config().group();
+            final EventLoopGroup workerGroup = bootstrap.config().childGroup();
+            // null if factory never started
+            if (parentChannel != null) {
+                ChannelFuture parentCloseFuture = parentChannel.close();
+                if (bossGroup != null) {
+                    parentCloseFuture.addListener(future -> {
+                        bossGroup.shutdownGracefully();
+                    });
+                }
+                closeAll(ServerCnxn.DisconnectReason.SERVER_SHUTDOWN);
+                ChannelGroupFuture allChannelsCloseFuture = allChannels.close();
+                if (workerGroup != null) {
+                    allChannelsCloseFuture.addListener(future -> {
+                        workerGroup.shutdownGracefully();
+                    });
+                }
+            } else {
+                if (bossGroup != null) {
                     bossGroup.shutdownGracefully();
-                });
-            }
-            closeAll(ServerCnxn.DisconnectReason.SERVER_SHUTDOWN);
-            ChannelGroupFuture allChannelsCloseFuture = allChannels.close();
-            if (workerGroup != null) {
-                allChannelsCloseFuture.addListener(future -> {
+                }
+                if (workerGroup != null) {
                     workerGroup.shutdownGracefully();
-                });
+                }
             }
-        } else {
-            if (bossGroup != null) {
-                bossGroup.shutdownGracefully();
-            }
-            if (workerGroup != null) {
-                workerGroup.shutdownGracefully();
-            }
-        }
 
-        if (zkServer != null) {
-            zkServer.shutdown();
-        }
-        synchronized (this) {
-            killed = true;
-            notifyAll();
+            if (zkServer != null) {
+                zkServer.shutdown();
+            }
+        } finally {
+            synchronized (this) {
+                killed = true;
+                notifyAll();
+            }
         }
     }
 

@@ -20,6 +20,7 @@ package org.apache.zookeeper.server;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import java.net.InetSocketAddress;
@@ -105,6 +106,58 @@ public class NettyServerCnxnFactoryTest extends ClientBase {
         Thread.sleep(100);
 
         assertTrue(factory.getParentChannel().isActive());
+    }
+
+    @Test
+    public void testShutdownUnblocksJoinWhenZkServerShutdownThrows() throws Exception {
+        InetSocketAddress addr = new InetSocketAddress(PortAssignment.unique());
+        NettyServerCnxnFactory factory = new NettyServerCnxnFactory();
+        factory.configure(addr, 100, -1, false);
+        factory.start();
+
+        ZooKeeperServer failingServer = new ZooKeeperServer() {
+            {
+                setState(State.RUNNING);
+            }
+
+            @Override
+            protected void shutdownComponents() {
+                throw new RuntimeException("simulated zkServer shutdown failure");
+            }
+        };
+        factory.setZooKeeperServer(failingServer);
+
+        CountDownLatch joinEntered = new CountDownLatch(1);
+        CountDownLatch joinCompleted = new CountDownLatch(1);
+        Thread joinThread = new Thread(() -> {
+            try {
+                joinEntered.countDown();
+                factory.join();
+                joinCompleted.countDown();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "netty-join-test");
+        joinThread.start();
+        try {
+            assertTrue(joinEntered.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (joinThread.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertEquals(Thread.State.WAITING, joinThread.getState(),
+                    "joinThread should be blocked in factory.join()");
+
+            RuntimeException thrown = assertThrows(RuntimeException.class, factory::shutdown);
+            assertEquals("simulated zkServer shutdown failure", thrown.getMessage());
+            assertTrue(joinCompleted.await(5, TimeUnit.SECONDS),
+                    "join() should not hang when zkServer.shutdown() throws");
+            // Subsequent shutdown() must be a no-op once killed is set
+            factory.shutdown();
+        } finally {
+            joinThread.interrupt();
+            joinThread.join(5000);
+        }
     }
 
     /*
