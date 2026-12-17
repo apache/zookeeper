@@ -18,8 +18,8 @@
 
 package org.apache.zookeeper.server;
 
-import java.util.Collection;
-import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.zookeeper.DeleteContainerRequest;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.common.Time;
+import org.apache.zookeeper.data.StatPersisted;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -139,10 +140,13 @@ public class ContainerManager {
      */
     public void checkContainers() throws InterruptedException {
         long minIntervalMs = getMinIntervalMs();
-        for (String containerPath : getCandidates()) {
+        for (Map.Entry<String, Long> candidate : getCandidates().entrySet()) {
+            String containerPath = candidate.getKey();
             long startMs = Time.currentElapsedTime();
 
-            DeleteContainerRequest record = new DeleteContainerRequest(containerPath);
+            // the node is only deleted if it still has the mzxid it had when it was picked, so not if
+            // it was modified, or deleted and created again at the same path, since then
+            DeleteContainerRequest record = new DeleteContainerRequest(containerPath, candidate.getValue());
             Request request = new Request(null, 0, 0, ZooDefs.OpCode.deleteContainer, RequestRecord.fromRecord(record), null);
             try {
                 LOG.info("Attempting to delete candidate container: {}", containerPath);
@@ -181,20 +185,30 @@ public class ContainerManager {
         return maxNeverUsedIntervalMs;
     }
 
+    /**
+     * @return the paths of the nodes to delete, each with the mzxid the node had when it was picked.
+     *         Each node is checked against one consistent copy of its stat, and a later change to
+     *         the node's data, which restarts its TTL, also changes the mzxid. Children added later
+     *         are caught when the request is processed, which only deletes an empty node.
+     */
     // VisibleForTesting
-    protected Collection<String> getCandidates() {
-        Set<String> candidates = new HashSet<>();
+    protected Map<String, Long> getCandidates() {
+        Map<String, Long> candidates = new HashMap<>();
         for (String containerPath : zkDb.getDataTree().getContainers()) {
             DataNode node = zkDb.getDataTree().getNode(containerPath);
-            if ((node != null) && node.getChildren().isEmpty()) {
+            if (node == null) {
+                continue;
+            }
+            StatPersisted stat = copyStat(node);
+            if (node.getChildren().isEmpty()) {
                 /*
                     cversion > 0: keep newly created containers from being deleted
                     before any children have been added. If you were to create the
                     container just before a container cleaning period the container
                     would be immediately be deleted.
                  */
-                if (node.stat.getCversion() > 0) {
-                    candidates.add(containerPath);
+                if (stat.getCversion() > 0) {
+                    candidates.put(containerPath, stat.getMzxid());
                 } else {
                     /*
                         Users may not want unused containers to live indefinitely. Allow a system
@@ -202,7 +216,7 @@ public class ContainerManager {
                         to stay before being deleted
                      */
                     if ((maxNeverUsedIntervalMs != 0) && (getElapsed(node) > maxNeverUsedIntervalMs)) {
-                        candidates.add(containerPath);
+                        candidates.put(containerPath, stat.getMzxid());
                     }
                 }
             }
@@ -210,18 +224,32 @@ public class ContainerManager {
         for (String ttlPath : zkDb.getDataTree().getTtls()) {
             DataNode node = zkDb.getDataTree().getNode(ttlPath);
             if (node != null) {
+                StatPersisted stat = copyStat(node);
                 Set<String> children = node.getChildren();
                 if (children.isEmpty()) {
-                    if (EphemeralType.get(node.stat.getEphemeralOwner()) == EphemeralType.TTL) {
-                        long ttl = EphemeralType.TTL.getValue(node.stat.getEphemeralOwner());
+                    if (EphemeralType.get(stat.getEphemeralOwner()) == EphemeralType.TTL) {
+                        long ttl = EphemeralType.TTL.getValue(stat.getEphemeralOwner());
                         if ((ttl != 0) && (getElapsed(node) > ttl)) {
-                            candidates.add(ttlPath);
+                            candidates.put(ttlPath, stat.getMzxid());
                         }
                     }
                 }
             }
         }
         return candidates;
+    }
+
+    /**
+     * Copies the node's stat under the node's lock, so its fields are consistent with each other.
+     * {@link #getElapsed} reads the mtime again afterwards, which is no older than the copy, and a
+     * newer mtime comes with a newer mzxid, so the delete request is rejected in that case.
+     */
+    private static StatPersisted copyStat(DataNode node) {
+        StatPersisted stat = new StatPersisted();
+        synchronized (node) {
+            stat.copyFrom(node.stat);
+        }
+        return stat;
     }
 
     // VisibleForTesting
