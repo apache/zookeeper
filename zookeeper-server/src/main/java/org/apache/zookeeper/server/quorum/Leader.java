@@ -360,7 +360,7 @@ public class Leader extends LearnerMaster {
     }
 
     Optional<ServerSocket> createServerSocket(InetSocketAddress address, boolean portUnification, boolean sslQuorum) {
-        ServerSocket serverSocket;
+        ServerSocket serverSocket = null;
         try {
             if (portUnification || sslQuorum) {
                 serverSocket = new UnifiedServerSocket(self.getX509Util(), portUnification);
@@ -372,6 +372,13 @@ public class Leader extends LearnerMaster {
             return Optional.of(serverSocket);
         } catch (IOException e) {
             LOG.error("Couldn't bind to {}", address.toString(), e);
+            if (serverSocket != null) {
+                try {
+                    serverSocket.close();
+                } catch (IOException ce) {
+                    e.addSuppressed(ce);
+                }
+            }
         }
         return Optional.empty();
     }

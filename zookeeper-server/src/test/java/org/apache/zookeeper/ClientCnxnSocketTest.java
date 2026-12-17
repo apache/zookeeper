@@ -21,13 +21,18 @@ package org.apache.zookeeper;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import java.io.IOException;
 import org.apache.zookeeper.client.ZKClientConfig;
+import org.apache.zookeeper.common.NettyUtils;
 import org.apache.zookeeper.common.ZKConfig;
 import org.apache.zookeeper.test.TestByteBufAllocator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 public class ClientCnxnSocketTest {
 
@@ -62,6 +67,29 @@ public class ClientCnxnSocketTest {
             assertTrue(e.getMessage().contains(value));
         }
 
+    }
+
+    /*
+     * ZOOKEEPER-5145: the event loop group used to be allocated before
+     * initProperties() was called, so a configuration error left it allocated
+     * with no reference the caller could use to shut it down. The allocation
+     * must not happen when initProperties() fails.
+     */
+    @Test
+    public void testEventLoopGroupIsNotCreatedWhenJuteMaxBufferIsInvalid() {
+        ZKClientConfig clientConfig = new ZKClientConfig();
+        String value = "SomeInvalidInt";
+        clientConfig.setProperty(ZKConfig.JUTE_MAXBUFFER, value);
+
+        try (MockedStatic<NettyUtils> nettyUtils = mockStatic(NettyUtils.class)) {
+            try {
+                new ClientCnxnSocketNetty(clientConfig);
+                fail("IOException is expected.");
+            } catch (IOException e) {
+                assertTrue(e.getMessage().contains(value));
+            }
+            nettyUtils.verify(() -> NettyUtils.newNioOrEpollEventLoopGroup(anyInt()), never());
+        }
     }
 
     /*
