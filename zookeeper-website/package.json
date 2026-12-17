@@ -112,7 +112,7 @@
     "tw-animate-css": "1.3.3",
     "typescript": "^5.9.2",
     "typescript-eslint": "^8.65.0",
-    "vite": "^7.3.6",
+    "vite": "^7.3.8",
     "vitest": "^4.1.0"
   },
   "allowScripts": {
