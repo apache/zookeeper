@@ -91,6 +91,15 @@ public class SSLContextAndOptions {
         return configureSSLSocket((SSLSocket) clientSSLContext.getSocketFactory().createSocket(), true);
     }
 
+    /**
+     * Layers a client-mode SSLSocket over a connected socket. The host is the one that was dialed,
+     * which the JSSE provider needs for endpoint identification.
+     */
+    public SSLSocket createSSLSocket(Socket connectedSocket, String host, int port) throws IOException {
+        return configureSSLSocket(
+            (SSLSocket) clientSSLContext.getSocketFactory().createSocket(connectedSocket, host, port, true), true);
+    }
+
     public SSLSocket createSSLSocket(Socket socket, byte[] pushbackBytes) throws IOException {
         SSLSocket sslSocket;
         if (pushbackBytes != null && pushbackBytes.length > 0) {

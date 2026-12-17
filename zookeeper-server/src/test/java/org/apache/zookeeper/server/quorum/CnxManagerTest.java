@@ -31,8 +31,8 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
@@ -412,12 +412,8 @@ public class CnxManagerTest extends ZKTestCase {
         final CountDownLatch closeLatch = new CountDownLatch(1);
         QuorumX509Util mockedX509Util = new QuorumX509Util() {
             @Override
-            public SSLSocket createSSLSocket() {
+            public SSLSocket createSSLSocket(Socket connectedSocket, String host, int port) {
                 return new SSLSocket() {
-
-                    @Override
-                    public void connect(SocketAddress endpoint, int timeout) {
-                    }
 
                     @Override
                     public void startHandshake() throws IOException {
@@ -425,7 +421,8 @@ public class CnxManagerTest extends ZKTestCase {
                     }
 
                     @Override
-                    public void close() {
+                    public void close() throws IOException {
+                        connectedSocket.close();
                         closeLatch.countDown();
                     }
 
@@ -490,8 +487,12 @@ public class CnxManagerTest extends ZKTestCase {
 
         peer.setSslQuorum(true);
         QuorumCnxManager cnxManager = peer.createCnxnManager();
-        cnxManager.connectOne(1, peers.get(1L).electionAddr);
-        assertTrue(closeLatch.await(1, TimeUnit.SECONDS));
+        // the dial needs a peer to connect to
+        try (ServerSocket listener = new ServerSocket()) {
+            listener.bind(peers.get(1L).electionAddr.getOne());
+            cnxManager.connectOne(1, peers.get(1L).electionAddr);
+            assertTrue(closeLatch.await(1, TimeUnit.SECONDS));
+        }
     }
 
     /*

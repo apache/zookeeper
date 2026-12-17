@@ -829,6 +829,13 @@ public abstract class X509Util implements Closeable, AutoCloseable {
         return getDefaultSSLContextAndOptions().createSSLSocket();
     }
 
+    /**
+     * Layers a client-mode SSLSocket over a connected socket, for the given peer host.
+     */
+    public SSLSocket createSSLSocket(Socket connectedSocket, String host, int port) throws X509Exception, IOException {
+        return getDefaultSSLContextAndOptions().createSSLSocket(connectedSocket, host, port);
+    }
+
     public SSLSocket createSSLSocket(Socket socket, byte[] pushbackBytes) throws X509Exception, IOException {
         return getDefaultSSLContextAndOptions().createSSLSocket(socket, pushbackBytes);
     }
