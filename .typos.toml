@@ -17,6 +17,24 @@
 # under the License.
 #
 
+[default]
+extend-ignore-re = [
+    # zookeeper-client-rust
+    # A compiler include flag.
+    "-Iinclude\\b",
+    # The QNX target name.
+    'target_os = "nto"',
+    # Test strings that are not words.
+    'caf\\u\{e9\}',
+    'b"hel\\x',
+    # The "ba" store names in the TLS corpus script.
+    '\b(L1?ba|BA_(\$i|\d+)|tc[0-9a-z-]*-ba)\b',
+    '\bdepth ba bb\b',
+    '\bba "/CN=Budget A"',
+    # Base64 lines in PEM test fixtures.
+    '(?m)^\s*[A-Za-z0-9+/]{16,}={0,2}\\n\\$',
+]
+
 [default.extend-words]
 # abbr
 "aroun" = "aroun"
@@ -45,6 +63,17 @@
 "locahost" = "locahost"
 "leafs" = "leafs"
 "sceen" = "sceen"
+# zookeeper-client-rust
+# "EDE" is the DES-EDE3 cipher mode.
+"ede" = "ede"
+
+[default.extend-identifiers]
+# zookeeper-client-rust
+# Test corpus certificate names.
+"CAnc" = "CAnc"
+"Lik1" = "Lik1"
+# The feature regex in the ABI test script.
+"FEATRE" = "FEATRE"
 
 [files]
 extend-exclude = [
