@@ -186,6 +186,11 @@ public class SnapshotComparer {
             DataNode childNode = dataTree.getNode(childPath);
             long size;
             synchronized (childNode) {
+              // Only session-owned nodes are transient. Containers and TTL nodes
+              // also encode metadata in the owner field and must remain visible.
+              if (EphemeralType.get(childNode.stat.getEphemeralOwner()) == EphemeralType.NORMAL) {
+                continue;
+              }
               size = childNode.data == null ? 0 : childNode.data.length;
             }
             TreeNode childTreeNode = new TreeNode(childPath, size);
