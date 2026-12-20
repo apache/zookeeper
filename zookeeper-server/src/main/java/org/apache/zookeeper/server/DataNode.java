@@ -142,6 +142,14 @@ public class DataNode implements Record {
         return Collections.unmodifiableSet(children);
     }
 
+    /**
+     * Copies the stat as the server stores it. Unlike {@link #copyStat(Stat)}, which gives the
+     * client's view, it keeps the ephemeral owner of container and TTL nodes and the raw cversion.
+     */
+    public synchronized void copyRawStat(StatPersisted to) {
+        to.copyFrom(stat);
+    }
+
     public synchronized void copyStat(Stat to) {
         to.setAversion(stat.getAversion());
         to.setCtime(stat.getCtime());

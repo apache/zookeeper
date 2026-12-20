@@ -199,7 +199,8 @@ public class ContainerManager {
             if (node == null) {
                 continue;
             }
-            StatPersisted stat = copyStat(node);
+            StatPersisted stat = new StatPersisted();
+            node.copyRawStat(stat);
             if (node.getChildren().isEmpty()) {
                 /*
                     cversion > 0: keep newly created containers from being deleted
@@ -215,7 +216,7 @@ public class ContainerManager {
                         property to be set that sets the max time for a cversion-0 container
                         to stay before being deleted
                      */
-                    if ((maxNeverUsedIntervalMs != 0) && (getElapsed(node) > maxNeverUsedIntervalMs)) {
+                    if ((maxNeverUsedIntervalMs != 0) && (getElapsed(stat) > maxNeverUsedIntervalMs)) {
                         candidates.put(containerPath, stat.getMzxid());
                     }
                 }
@@ -224,12 +225,13 @@ public class ContainerManager {
         for (String ttlPath : zkDb.getDataTree().getTtls()) {
             DataNode node = zkDb.getDataTree().getNode(ttlPath);
             if (node != null) {
-                StatPersisted stat = copyStat(node);
+                StatPersisted stat = new StatPersisted();
+                node.copyRawStat(stat);
                 Set<String> children = node.getChildren();
                 if (children.isEmpty()) {
                     if (EphemeralType.get(stat.getEphemeralOwner()) == EphemeralType.TTL) {
                         long ttl = EphemeralType.TTL.getValue(stat.getEphemeralOwner());
-                        if ((ttl != 0) && (getElapsed(node) > ttl)) {
+                        if ((ttl != 0) && (getElapsed(stat) > ttl)) {
                             candidates.put(ttlPath, stat.getMzxid());
                         }
                     }
@@ -239,22 +241,9 @@ public class ContainerManager {
         return candidates;
     }
 
-    /**
-     * Copies the node's stat under the node's lock, so its fields are consistent with each other.
-     * {@link #getElapsed} reads the mtime again afterwards, which is no older than the copy, and a
-     * newer mtime comes with a newer mzxid, so the delete request is rejected in that case.
-     */
-    private static StatPersisted copyStat(DataNode node) {
-        StatPersisted stat = new StatPersisted();
-        synchronized (node) {
-            stat.copyFrom(node.stat);
-        }
-        return stat;
-    }
-
     // VisibleForTesting
-    protected long getElapsed(DataNode node) {
-        return Time.currentWallTime() - node.stat.getMtime();
+    protected long getElapsed(StatPersisted stat) {
+        return Time.currentWallTime() - stat.getMtime();
     }
 
 }

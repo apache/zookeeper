@@ -330,15 +330,15 @@ public class PrepRequestProcessor extends ZooKeeperCriticalThread implements Req
             String path = txn.getPath();
             String parentPath = getParentPathAndValidate(path);
             ChangeRecord nodeRecord = getRecordForPath(path);
-            if (nodeRecord.childCount > 0) {
-                throw new KeeperException.NotEmptyException(path);
-            }
             // ContainerManager sends the mzxid the node had when it was picked for deletion. A node
             // that was modified, or deleted and created again at the same path, since then has a
-            // different mzxid.
+            // different mzxid. Adding children doesn't change the mzxid, so check them as well.
             if (txn.getMzxid() != DeleteContainerRequest.ANY_MZXID && txn.getMzxid() != nodeRecord.stat.getMzxid()) {
-                LOG.info("Not deleting {}: it was modified or replaced after it was picked for deletion", path);
+                LOG.debug("Not deleting {}: it was modified or replaced after it was picked for deletion", path);
                 throw new KeeperException.BadVersionException(path);
+            }
+            if (nodeRecord.childCount > 0) {
+                throw new KeeperException.NotEmptyException(path);
             }
             // Fallback for a request without mzxid, which can't tell whether the node was replaced,
             // and for a node replaced within the same multi, which has the same mzxid: at least

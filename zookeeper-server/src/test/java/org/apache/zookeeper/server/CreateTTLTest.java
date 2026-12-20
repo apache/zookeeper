@@ -41,6 +41,7 @@ import org.apache.zookeeper.OpResult;
 import org.apache.zookeeper.TestableZooKeeper;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.data.StatPersisted;
 import org.apache.zookeeper.metrics.MetricsUtils;
 import org.apache.zookeeper.proto.CreateResponse;
 import org.apache.zookeeper.proto.CreateTTLRequest;
@@ -209,7 +210,7 @@ public class CreateTTLTest extends ClientBase {
             }
 
             @Override
-            protected long getElapsed(DataNode node) {
+            protected long getElapsed(StatPersisted stat) {
                 return fakeElapsed.get();
             }
         };
@@ -227,8 +228,8 @@ public class CreateTTLTest extends ClientBase {
         final AtomicBoolean modified = new AtomicBoolean(false);
         ContainerManager containerManager = new ContainerManager(serverFactory.getZooKeeperServer().getZKDatabase(), serverFactory.getZooKeeperServer().firstProcessor, 1, 100) {
             @Override
-            protected long getElapsed(DataNode node) {
-                // the node is modified, which restarts its TTL, between reading its mzxid and checking its TTL
+            protected long getElapsed(StatPersisted stat) {
+                // the node is modified, which restarts its TTL, after its stat was copied to check its TTL
                 if (modified.compareAndSet(false, true)) {
                     try {
                         zk.setData("/foo", new byte[1], -1);
@@ -265,7 +266,7 @@ public class CreateTTLTest extends ClientBase {
             }
 
             @Override
-            protected long getElapsed(DataNode node) {
+            protected long getElapsed(StatPersisted stat) {
                 return fakeElapsed.get();
             }
         };
@@ -372,7 +373,7 @@ public class CreateTTLTest extends ClientBase {
     private ContainerManager newContainerManager(final AtomicLong fakeElapsed) {
         return new ContainerManager(serverFactory.getZooKeeperServer().getZKDatabase(), serverFactory.getZooKeeperServer().firstProcessor, 1, 100) {
             @Override
-            protected long getElapsed(DataNode node) {
+            protected long getElapsed(StatPersisted stat) {
                 return fakeElapsed.get();
             }
         };
