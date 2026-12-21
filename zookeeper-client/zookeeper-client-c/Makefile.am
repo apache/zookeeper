@@ -30,7 +30,8 @@ if ENABLEGCOV
   AM_LDFLAGS = -lgcov
 endif
 
-pkginclude_HEADERS = include/zookeeper.h include/zookeeper_version.h include/zookeeper_log.h include/proto.h include/recordio.h generated/zookeeper.jute.h
+pkginclude_HEADERS = include/zookeeper.h include/zookeeper.hpp include/zookeeper_version.h \
+	include/zookeeper_log.h include/proto.h include/recordio.h generated/zookeeper.jute.h
 EXTRA_DIST=LICENSE
 
 HASHTABLE_SRC = src/hashtable/hashtable_itr.h src/hashtable/hashtable_itr.c \
@@ -123,6 +124,7 @@ TEST_SOURCES = \
 	tests/TestReadOnlyClient.cc \
 	tests/TestXid.cc \
 	tests/TestLogClientEnv.cc \
+	tests/TestCppWrapper.cc \
         tests/TestSASLAuth.cc \
 	$(NULL)
 
