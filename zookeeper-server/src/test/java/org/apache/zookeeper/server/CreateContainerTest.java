@@ -24,11 +24,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -37,6 +41,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.jute.BinaryOutputArchive;
 import org.apache.zookeeper.AsyncCallback;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.DeleteContainerRequest;
@@ -46,6 +51,7 @@ import org.apache.zookeeper.TestableZooKeeper;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
 import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.data.StatPersisted;
 import org.apache.zookeeper.proto.ReplyHeader;
 import org.apache.zookeeper.proto.RequestHeader;
 import org.apache.zookeeper.test.ClientBase;
@@ -234,8 +240,8 @@ public class CreateContainerTest extends ClientBase {
         zk.create("/foo/bar", new byte[0], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
 
         ContainerManager containerManager = new ContainerManager(serverFactory.getZooKeeperServer().getZKDatabase(), serverFactory.getZooKeeperServer().firstProcessor, 1, 100) {
-            @Override protected Collection<String> getCandidates() {
-                return Collections.singletonList("/foo");
+            @Override protected Map<String, Long> getCandidates() {
+                return Collections.singletonMap("/foo", DeleteContainerRequest.ANY_MZXID);
             }
         };
         containerManager.checkContainers();
@@ -246,7 +252,10 @@ public class CreateContainerTest extends ClientBase {
 
     @Test
     @Timeout(value = 30)
-    public void testMaxPerMinute() throws InterruptedException {
+    public void testMaxPerMinute() throws KeeperException, InterruptedException {
+        for (String path : Arrays.asList("/one", "/two", "/three", "/four")) {
+            createEmptiedContainer(path);
+        }
         final BlockingQueue<String> queue = new LinkedBlockingQueue<>();
         RequestProcessor processor = new RequestProcessor() {
             @Override
@@ -269,8 +278,12 @@ public class CreateContainerTest extends ClientBase {
             }
 
             @Override
-            protected Collection<String> getCandidates() {
-                return Arrays.asList("/one", "/two", "/three", "/four");
+            protected Map<String, Long> getCandidates() {
+                Map<String, Long> candidates = new LinkedHashMap<>();
+                for (String path : Arrays.asList("/one", "/two", "/three", "/four")) {
+                    candidates.put(path, DeleteContainerRequest.ANY_MZXID);
+                }
+                return candidates;
             }
         };
         Executors.newSingleThreadExecutor().submit(() -> {
@@ -288,6 +301,115 @@ public class CreateContainerTest extends ClientBase {
 
     @Test
     @Timeout(value = 30)
+    public void testReplacementPersistentNodeIsNotDeleted() throws KeeperException, InterruptedException {
+        createEmptiedContainer("/foo");
+        long oldCzxid = zk.exists("/foo", false).getCzxid();
+
+        ContainerManager containerManager = new ContainerManager(serverFactory.getZooKeeperServer().getZKDatabase(), serverFactory.getZooKeeperServer().firstProcessor, 1, 100) {
+            @Override protected void postDeleteRequest(Request request) throws RequestProcessor.RequestProcessorException {
+                // the container is replaced by a persistent node after it was checked for deletion
+                replace("/foo", "data".getBytes(), CreateMode.PERSISTENT);
+                super.postDeleteRequest(request);
+            }
+        };
+        containerManager.checkContainers();
+
+        assertTrue(completedContainerDeletions.tryAcquire(1, TimeUnit.SECONDS));
+        Stat stat = zk.exists("/foo", false);
+        assertNotNull(stat, "Persistent node should not have been deleted");
+        assertNotEquals(oldCzxid, stat.getCzxid());
+    }
+
+    @Test
+    @Timeout(value = 30)
+    public void testReplacementContainerIsNotDeleted() throws KeeperException, InterruptedException {
+        createEmptiedContainer("/foo");
+        long oldCzxid = zk.exists("/foo", false).getCzxid();
+
+        ContainerManager containerManager = new ContainerManager(serverFactory.getZooKeeperServer().getZKDatabase(), serverFactory.getZooKeeperServer().firstProcessor, 1, 100) {
+            @Override protected void postDeleteRequest(Request request) throws RequestProcessor.RequestProcessorException {
+                // the container is replaced by a new container after it was checked for deletion
+                replace("/foo", new byte[0], CreateMode.CONTAINER);
+                super.postDeleteRequest(request);
+            }
+        };
+        containerManager.checkContainers();
+
+        assertTrue(completedContainerDeletions.tryAcquire(1, TimeUnit.SECONDS));
+        Stat stat = zk.exists("/foo", false);
+        assertNotNull(stat, "New container should not have been deleted");
+        assertNotEquals(oldCzxid, stat.getCzxid());
+    }
+
+    @Test
+    @Timeout(value = 30)
+    public void testDeleteContainerRequestDoesNotDeletePersistentNode() throws Exception {
+        zk.create("/foo", "data".getBytes(), ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+
+        DeleteContainerRequest record = new DeleteContainerRequest("/foo");
+        Request request = new Request(null, 0, 0, ZooDefs.OpCode.deleteContainer, RequestRecord.fromRecord(record), null);
+        serverFactory.getZooKeeperServer().firstProcessor.processRequest(request);
+
+        assertTrue(completedContainerDeletions.tryAcquire(1, TimeUnit.SECONDS));
+        assertNotNull(zk.exists("/foo", false), "Persistent node should not have been deleted");
+    }
+
+    @Test
+    @Timeout(value = 30)
+    public void testDeleteContainerRequestWithoutMzxidStillDeletesContainer() throws Exception {
+        createEmptiedContainer("/foo");
+
+        // a request in the format of servers before mzxid was added, as in a rolling upgrade
+        Request request = new Request(null, 0, 0, ZooDefs.OpCode.deleteContainer,
+                RequestRecord.fromBytes(ByteBuffer.wrap(serializePathOnly("/foo"))), null);
+        assertEquals(DeleteContainerRequest.ANY_MZXID, request.readRequestRecord(DeleteContainerRequest::new).getMzxid());
+        serverFactory.getZooKeeperServer().firstProcessor.processRequest(request);
+
+        assertTrue(completedContainerDeletions.tryAcquire(1, TimeUnit.SECONDS));
+        assertNull(zk.exists("/foo", false), "Container should have been deleted");
+    }
+
+    @Test
+    public void testDeleteContainerRequestSerialization() throws Exception {
+        for (long mzxid : new long[] {42, DeleteContainerRequest.ANY_MZXID}) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            new DeleteContainerRequest("/foo", mzxid).serialize(BinaryOutputArchive.getArchive(baos), "request");
+            DeleteContainerRequest read = new DeleteContainerRequest();
+            ByteBufferInputStream.byteBuffer2Record(ByteBuffer.wrap(baos.toByteArray()), read);
+            assertEquals("/foo", read.getPath());
+            assertEquals(mzxid, read.getMzxid());
+        }
+
+        // a request in the format from before mzxid was added is read without mzxid
+        DeleteContainerRequest read = new DeleteContainerRequest();
+        ByteBufferInputStream.byteBuffer2Record(ByteBuffer.wrap(serializePathOnly("/foo")), read);
+        assertEquals("/foo", read.getPath());
+        assertEquals(DeleteContainerRequest.ANY_MZXID, read.getMzxid());
+    }
+
+    private static byte[] serializePathOnly(String path) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        BinaryOutputArchive.getArchive(baos).writeBuffer(path.getBytes(StandardCharsets.UTF_8), "path");
+        return baos.toByteArray();
+    }
+
+    private void createEmptiedContainer(String path) throws KeeperException, InterruptedException {
+        zk.create(path, new byte[0], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.CONTAINER);
+        zk.create(path + "/bar", new byte[0], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        zk.delete(path + "/bar", -1);
+    }
+
+    private void replace(String path, byte[] data, CreateMode createMode) {
+        try {
+            zk.delete(path, -1);
+            zk.create(path, data, ZooDefs.Ids.OPEN_ACL_UNSAFE, createMode);
+        } catch (KeeperException | InterruptedException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    @Timeout(value = 30)
     public void testMaxNeverUsedInterval() throws KeeperException, InterruptedException {
         zk.create("/foo", new byte[0], ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.CONTAINER);
         AtomicLong elapsed = new AtomicLong(0);
@@ -300,7 +422,7 @@ public class CreateContainerTest extends ClientBase {
             }
 
             @Override
-            protected long getElapsed(DataNode node) {
+            protected long getElapsed(StatPersisted stat) {
                 return elapsed.get();
             }
         };
@@ -325,7 +447,7 @@ public class CreateContainerTest extends ClientBase {
                 super.postDeleteRequest(request);
             }
 
-            @Override protected long getElapsed(DataNode node) {
+            @Override protected long getElapsed(StatPersisted stat) {
                 return 10000;   // some number greater than 0
             }
         };
