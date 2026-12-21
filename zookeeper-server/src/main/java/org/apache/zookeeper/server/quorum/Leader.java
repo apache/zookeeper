@@ -1368,6 +1368,25 @@ public class Leader extends LearnerMaster {
         // Queue up any outstanding requests enabling the receipt of
         // new requests
         if (lastProposed > lastSeenZxid) {
+            // This learner is being synced up to lastSeenZxid, so any transaction
+            // it had acknowledged above that point is no longer in its log: it was
+            // sent a TRUNC or a SNAP, and the proposals above lastSeenZxid are
+            // re-sent below. Its stale ACKs must not keep counting towards those
+            // proposals, or the leader can commit a transaction that only a
+            // minority actually holds and lose it if the leader then fails.
+            int revoked = 0;
+            for (Map.Entry<Long, Proposal> entry : outstandingProposals.entrySet()) {
+                if (entry.getKey() > lastSeenZxid && entry.getValue().removeAck(handler.getSid())) {
+                    revoked++;
+                }
+            }
+            if (revoked > 0) {
+                LOG.info(
+                    "Revoked {} stale ACK(s) above 0x{} from learner sid {} being re-synced",
+                    revoked,
+                    Long.toHexString(lastSeenZxid),
+                    handler.getSid());
+            }
             for (Proposal p : toBeApplied) {
                 if (p.packet.getZxid() <= lastSeenZxid) {
                     continue;

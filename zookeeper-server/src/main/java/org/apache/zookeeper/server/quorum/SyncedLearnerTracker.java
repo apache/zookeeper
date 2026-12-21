@@ -41,6 +41,22 @@ public class SyncedLearnerTracker {
         return change;
     }
 
+    /**
+     * Revoke a previously recorded ACK. Needed when a learner re-syncs and is
+     * told to drop transactions it had already acknowledged: its old ACK must
+     * not keep counting towards those proposals' quorums.
+     */
+    public boolean removeAck(Long sid) {
+        boolean change = false;
+        for (QuorumVerifierAcksetPair qvAckset : qvAcksetPairs) {
+            if (qvAckset.getQuorumVerifier().getVotingMembers().containsKey(sid)
+                    && qvAckset.getAckset().remove(sid)) {
+                change = true;
+            }
+        }
+        return change;
+    }
+
     public boolean hasSid(long sid) {
         for (QuorumVerifierAcksetPair qvAckset : qvAcksetPairs) {
             if (!qvAckset.getQuorumVerifier().getVotingMembers().containsKey(sid)) {
