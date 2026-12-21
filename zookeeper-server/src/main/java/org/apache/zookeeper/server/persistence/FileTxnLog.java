@@ -487,9 +487,9 @@ public class FileTxnLog implements TxnLog, Closeable {
             }
             long pos = input.getPosition();
             // now, truncate at the current position
-            RandomAccessFile raf = new RandomAccessFile(itr.logFile, "rw");
-            raf.setLength(pos);
-            raf.close();
+            try (RandomAccessFile raf = new RandomAccessFile(itr.logFile, "rw")) {
+                raf.setLength(pos);
+            }
             while (itr.goToNextLog()) {
                 if (!itr.logFile.delete()) {
                     LOG.warn("Unable to truncate {}", itr.logFile);
@@ -857,3 +857,4 @@ public class FileTxnLog implements TxnLog, Closeable {
     }
 
 }
+
