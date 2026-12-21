@@ -421,7 +421,20 @@ public class Learner {
 
                     sockConnect(sock, address, Math.min(connectTimeout, remainingTimeout));
                     if (self.isSslQuorum()) {
-                        ((SSLSocket) sock).startHandshake();
+                        SSLSocket sslSock;
+                        try {
+                            sslSock = self.getX509Util()
+                                .createSSLSocket(sock, address.getHostString(), address.getPort());
+                        } catch (X509Exception | IOException e) {
+                            try {
+                                sock.close();
+                            } catch (IOException ce) {
+                                LOG.debug("Ignoring error closing socket to {}", address, ce);
+                            }
+                            throw e;
+                        }
+                        sock = sslSock;
+                        sslSock.startHandshake();
                     }
                     sock.setTcpNoDelay(nodelay);
                     break;
@@ -462,16 +475,11 @@ public class Learner {
     }
 
     /**
-     * Creating a simple or and SSL socket.
+     * Creating a plain socket. TLS is layered over it in connectToLeader once it is connected.
      * This can be overridden in tests to fake already connected sockets for connectToLeader.
      */
     protected Socket createSocket() throws X509Exception, IOException {
-        Socket sock;
-        if (self.isSslQuorum()) {
-            sock = self.getX509Util().createSSLSocket();
-        } else {
-            sock = new Socket();
-        }
+        Socket sock = new Socket();
         sock.setSoTimeout(self.tickTime * self.initLimit);
         return sock;
     }

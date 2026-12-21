@@ -22,6 +22,7 @@ import static org.apache.zookeeper.test.ClientBase.CONNECTION_TIMEOUT;
 import static org.apache.zookeeper.test.ClientBase.createTmpDir;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import com.sun.net.httpserver.Headers;
@@ -109,6 +110,7 @@ import org.bouncycastle.cert.ocsp.jcajce.JcaCertificateID;
 import org.bouncycastle.crypto.util.PublicKeyFactory;
 import org.bouncycastle.crypto.util.SubjectPublicKeyInfoFactory;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.bouncycastle.jsse.provider.BouncyCastleJsseProvider;
 import org.bouncycastle.openssl.MiscPEMGenerator;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.DigestCalculator;
@@ -118,6 +120,7 @@ import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder;
 import org.bouncycastle.util.io.pem.PemWriter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -477,6 +480,7 @@ public class QuorumSSLTest extends QuorumPeerTestBase {
         }
 
         Security.removeProvider("BC");
+        Security.removeProvider(BouncyCastleJsseProvider.PROVIDER_NAME);
         quorumX509Util.close();
     }
 
@@ -516,6 +520,91 @@ public class QuorumSSLTest extends QuorumPeerTestBase {
         q3.start();
 
         assertFalse(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp3, CONNECTION_TIMEOUT));
+    }
+
+    @Test
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    public void testQuorumSSLWithBouncyCastleJsseProvider() throws Exception {
+        Security.insertProviderAt(new BouncyCastleJsseProvider(), 1);
+        System.setProperty(quorumX509Util.getFipsModeProperty(), "true");
+        assertEquals(BouncyCastleJsseProvider.PROVIDER_NAME,
+            quorumX509Util.getDefaultSSLContext().getProvider().getName());
+
+        q1 = new MainThread(1, clientPortQp1, quorumConfiguration, SSL_QUORUM_ENABLED);
+        q2 = new MainThread(2, clientPortQp2, quorumConfiguration, SSL_QUORUM_ENABLED);
+
+        q1.start();
+        q2.start();
+
+        assertTrue(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp1, CONNECTION_TIMEOUT));
+        assertTrue(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp2, CONNECTION_TIMEOUT));
+    }
+
+    private String writeBadSanKeystore() throws Exception {
+        String path = tmpDir + "/badhost.jks";
+        X509Certificate badHostCert = buildEndEntityCert(
+            defaultKeyPair,
+            rootCertificate,
+            rootKeyPair.getPrivate(),
+            "bleepbloop",
+            "140.211.11.105",
+            null,
+            null);
+        writeKeystore(badHostCert, defaultKeyPair, path);
+        return path;
+    }
+
+    // The bad certificate is on server 1 and client hostnames are not verified,
+    // so only servers 2 and 3 dialing it for leader election can reject it.
+    @Test
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    public void testOutboundHostnameVerificationOnElectionConnection() throws Exception {
+        System.setProperty(quorumX509Util.getFipsModeProperty(), "true");
+        System.setProperty(quorumX509Util.getSslClientHostnameVerificationEnabledProperty(), "false");
+        try {
+            String badKeystore = writeBadSanKeystore();
+
+            q2 = new MainThread(2, clientPortQp2, quorumConfiguration, SSL_QUORUM_ENABLED);
+            q3 = new MainThread(3, clientPortQp3, quorumConfiguration, SSL_QUORUM_ENABLED);
+            q2.start();
+            q3.start();
+            assertTrue(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp2, CONNECTION_TIMEOUT));
+            assertTrue(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp3, CONNECTION_TIMEOUT));
+
+            System.setProperty(quorumX509Util.getSslKeystoreLocationProperty(), badKeystore);
+            q1 = new MainThread(1, clientPortQp1, quorumConfiguration, SSL_QUORUM_ENABLED);
+            q1.start();
+            assertFalse(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp1, CONNECTION_TIMEOUT));
+        } finally {
+            System.clearProperty(quorumX509Util.getSslClientHostnameVerificationEnabledProperty());
+        }
+    }
+
+    // Server 3 has the bad certificate and wins the election, so server 1 has to dial it as a learner.
+    @Test
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    public void testOutboundHostnameVerificationOnLearnerConnection() throws Exception {
+        System.setProperty(quorumX509Util.getFipsModeProperty(), "true");
+        System.setProperty(quorumX509Util.getSslClientHostnameVerificationEnabledProperty(), "false");
+        try {
+            String badKeystore = writeBadSanKeystore();
+
+            q1 = new MainThread(1, clientPortQp1, quorumConfiguration, SSL_QUORUM_ENABLED);
+            q1.start();
+            for (int i = 0; i < 100 && q1.getQuorumPeer() == null; i++) {
+                Thread.sleep(100);
+            }
+            assertNotNull(q1.getQuorumPeer(), "server 1 did not start");
+            // server 1 must read the good keystore before the property is switched
+            q1.getQuorumPeer().getX509Util().getDefaultSSLContext();
+
+            System.setProperty(quorumX509Util.getSslKeystoreLocationProperty(), badKeystore);
+            q3 = new MainThread(3, clientPortQp3, quorumConfiguration, SSL_QUORUM_ENABLED);
+            q3.start();
+            assertFalse(ClientBase.waitForServerUp("127.0.0.1:" + clientPortQp1, CONNECTION_TIMEOUT));
+        } finally {
+            System.clearProperty(quorumX509Util.getSslClientHostnameVerificationEnabledProperty());
+        }
     }
 
     @TestBothFipsModes
