@@ -573,6 +573,12 @@
     <c-client-openssl>yes</c-client-openssl>
     <c-client-sasl>yes</c-client-sasl>
 
+    <!-- parameters to pass to the Rust client build (see zookeeper-client-rust/maven/README.md) -->
+    <rust-tls>no</rust-tls>
+    <rust-tls-provider>ring</rust-tls-provider>
+    <rust-cargo-vendor></rust-cargo-vendor>
+    <rust-system-crates></rust-system-crates>
+
   </properties>
 
   <dependencyManagement>

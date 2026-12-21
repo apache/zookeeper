@@ -86,6 +86,50 @@ jobs:
         name: cppunit-logs-${{ matrix.profile.name }}
         path: ./zookeeper-client/zookeeper-client-c/target/c/TEST-*.txt
         if-no-files-found: ignore
+  rust:
+    # The default build does not build the optional Rust client module.
+    # This job builds it with the legacy C client, so a change to the Java,
+    # Jute or C client code that breaks the Rust client fails CI.
+    name: Rust client
+    timeout-minutes: 120
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+    - name: Set up JDK 17
+      uses: actions/setup-java@ad2b38190b15e4d6bdf0c97fb4fca8412226d287 # v5.3.0
+      with:
+        java-version: 17
+        distribution: temurin
+        cache: 'maven'
+    - name: Show the first log message
+      run: git log -n1
+    - name: Install C Dependencies
+      run: |
+        sudo apt update
+        sudo apt install -y libcppunit-dev libsasl2-dev
+    - name: Set up the Rust toolchain
+      # The lint step treats warnings as errors. A fixed toolchain stops a new
+      # stable release from failing the job for code that did not change.
+      run: |
+        rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+        rustup default 1.99.1
+        cargo --version
+        rustc --version
+    - name: Build with Maven (-Pfull-build -Prust)
+      run: mvn -B -V -e -ntp "-Dstyle.color=always" -Pfull-build -Prust -DskipTests verify
+      env:
+        MAVEN_OPTS: -Djansi.force=true
+    - name: Check the Rust Jute output and fixtures
+      run: mvn -B -V -e -ntp "-Dstyle.color=always" -Prust -pl zookeeper-jute test -Dtest=RustGeneratorTest
+      env:
+        MAVEN_OPTS: -Djansi.force=true
+    - name: Upload unit test results
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: surefire-reports-rust
+        path: ./**/target/surefire-reports/
+        if-no-files-found: ignore
   typo-check:
     name: Typo Check
     # only run on pull requests because of security reasons

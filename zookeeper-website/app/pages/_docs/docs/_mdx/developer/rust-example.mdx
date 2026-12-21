@@ -1,0 +1,408 @@
+---
+title: "Rust Example"
+description: "Walks through building a complete ZooKeeper watch client in Rust, covering the asynchronous apache-zookeeper API, one-shot watch re-registration, connection loss and session expiry, and graceful shutdown."
+---
+
+## A Simple Watch Client
+
+This guide walks through a watch client built with the **apache-zookeeper** Rust crate. Like the [Java Example](/developer/java-example), it monitors a znode and starts, restarts, or stops an external program as the znode's state changes.
+
+### Requirements
+
+The client must:
+
+- Accept as command-line arguments:
+  - the address of the ZooKeeper service
+  - the znode path to watch
+  - a file path for writing the znode data
+  - an executable and optional arguments
+- Fetch the znode's data, write it to the output file, and launch the executable.
+- Rewrite the output file and restart the executable whenever the znode data changes.
+- Stop the executable if the znode is deleted.
+- Stop the executable and exit cleanly if the session expires or the user sends Ctrl-C.
+
+### Program Design
+
+Unlike the callback-driven Java example, **apache-zookeeper** exposes an async/await API where each request returns a future and each watch is an awaitable handle. This lets the client track the znode in a single sequential loop:
+
+1. Read the znode and register a watch on it.
+1. If the observed data differs from the previous value, restart or stop the executable.
+1. Await the watch event, then repeat from step 1.
+
+The implementation separates cleanly into three components: **Executor** manages the child process lifecycle, **watch** drives the state-reconciliation loop, and **run** establishes the ZooKeeper session, supervises the loop alongside Ctrl-C handling, and closes the session on exit.
+
+## Project Setup
+
+Because **apache-zookeeper** is not published to crates.io, the example references it by path from a ZooKeeper checkout. Generate the Jute protocol sources before building as described in the [Rust Binding](/developer/programmers-guide/bindings#rust-binding) section of the Programmer's Guide, then create _Cargo.toml_:
+
+```toml
+[package]
+name = "executor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+apache-zookeeper = { path = "/path/to/zookeeper/zookeeper-client/zookeeper-client-rust/crates/zk-client" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+```
+
+The example enables three Tokio features: `macros` (for `#[tokio::main]` and `tokio::select!`), `rt-multi-thread` (the multithreaded runtime on which the client schedules its network I/O task), and `signal` (for Ctrl-C handling).
+
+## The Executor Type
+
+`Executor` tracks the output file, the command to launch, and any currently running child process:
+
+```rust
+/// Manages the child process lifecycle for the watched znode.
+struct Executor {
+    filename: String,
+    program: String,
+    args: Vec<String>,
+    child: Option<Child>,
+}
+```
+
+`restart` terminates any active child, writes the latest znode payload to disk, and spawns a fresh process; `stop` kills the child and reaps it. This component has no ZooKeeper dependency, and because spawned processes inherit the client's standard output and error descriptors directly, no stream-pumping threads are needed as in the Java example.
+
+## Reading the Znode and Setting the Watch
+
+`read` snapshots the znode's current data and arms a single existence watch covering creation, data updates, and deletion:
+
+```rust
+/// Reads the znode payload (or `None` if absent) and registers an exists watch.
+async fn read(zk: &Client, znode: &str) -> Result<(Option<Vec<u8>>, OneshotWatcher), Error> {
+    let (stat, watcher) = zk.exists_watched(znode).await?;
+    if stat.is_none() {
+        return Ok((None, watcher));
+    }
+    match zk.get_data(znode).await {
+        Ok((data, _stat)) => Ok((Some(data), watcher)),
+        // The znode was deleted between exists and get_data; the registered watch will fire.
+        Err(Error::NoNode) => Ok((None, watcher)),
+        Err(e) => Err(e),
+    }
+}
+```
+
+`Client::exists_watched` checks for the znode and attaches a one-shot watch in a single round trip, even when the znode does not yet exist (allowing the client to observe future creation). By contrast, `Client::get_data_watched` returns `Error::NoNode` without registering a watch for a missing path. When the znode is present, `Client::get_data` fetches its payload without attaching a redundant watch.
+
+If another client deletes the znode between `exists_watched` and `get_data`, `get_data` returns `Error::NoNode`. `read` treats that as an absent znode rather than an error, since the exists watch is already armed for the deletion.
+
+<Callout type="info">
+
+One-shot watches fire once and are re-armed on the next iteration of the loop. To keep a watch registered across multiple events, use `Client::add_watch` with `AddWatchMode::Persistent`. See [ZooKeeper Watches](/developer/programmers-guide/watches) in the Programmer's Guide for full watch semantics.
+
+</Callout>
+
+## The Watch Loop
+
+`watch` reconciles the local child process against the znode until the session terminates:
+
+```rust
+/// Reconciles the child process with the znode until the session ends.
+async fn watch(
+    zk: &Client,
+    znode: &str,
+    exec: &mut Executor,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut prev: Option<Vec<u8>> = None;
+    loop {
+        let (data, watcher) = match read(zk, znode).await {
+            Ok(result) => result,
+            // Wait for automatic reconnection before retrying the read and watch registration.
+            Err(Error::ConnectionLoss) => {
+                if wait_connected(zk).await {
+                    continue;
+                }
+                println!("Session ended: {:?}", zk.state().state);
+                return Ok(());
+            }
+            Err(Error::SessionExpired) => {
+                println!("Session expired");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if data != prev {
+            match &data {
+                Some(bytes) => exec.restart(bytes)?,
+                None => exec.stop(),
+            }
+            prev = data;
+        }
+        match watcher.await {
+            Ok(event) => println!("Event {:?} on {}", event.kind, event.path),
+            Err(WatchError::SessionExpired) => {
+                println!("Session expired");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+```
+
+Like the Java example, the loop compares the current payload against the previous snapshot so identical writes leave the running process undisturbed.
+
+Session and transport failures are handled as follows:
+
+- **Connection loss:** In-flight requests fail with `Error::ConnectionLoss` when the connection drops. Because the client reconnects automatically in the background, the loop waits for recovery via `wait_connected` (which observes `StateWatcher` until the session reconnects or reaches a terminal state) and retries the read.
+- **Watches across reconnects:** An awaited `OneshotWatcher` survives transient disconnects. On reconnect, the client re-registers active watches and the server delivers any missed events.
+- **Session expiry:** Once a session expires, its ephemeral nodes and watches are invalidated on the server; requests return `Error::SessionExpired` and watches return `WatchError::SessionExpired`. Expired sessions cannot be resumed, so the example exits (a long-lived service would construct a new `Client` and re-synchronize its state).
+- **Other errors:** Unexpected errors propagate out of `watch` so `run` can stop the child process, close the session, and exit with a failure status.
+
+```rust
+/// Blocks until the client reconnects, returning `false` if the session reaches a terminal state.
+async fn wait_connected(zk: &Client) -> bool {
+    let mut states = zk.state_watcher();
+    loop {
+        let state = states.current().state;
+        if state.is_connected() {
+            return true;
+        }
+        if state.is_terminal() {
+            return false;
+        }
+        states.changed().await;
+    }
+}
+```
+
+## Connecting and Shutting Down
+
+`run` establishes the ZooKeeper session, drives the watch loop until completion or Ctrl-C, and performs cleanup:
+
+```rust
+async fn run(
+    host_port: &str,
+    znode: &str,
+    mut exec: Executor,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let zk = Client::builder(host_port)
+        .session_timeout(Duration::from_secs(3))
+        .connect()
+        .await?;
+    let result = tokio::select! {
+        result = watch(&zk, znode, &mut exec) => result,
+        _ = tokio::signal::ctrl_c() => {
+            println!("Interrupted");
+            Ok(())
+        }
+    };
+    // Always stop the child and close the session explicitly so the server releases it immediately.
+    exec.stop();
+    zk.close().await?;
+    result
+}
+```
+
+`Client::builder` accepts a standard connection string (such as `zk1:2181,zk2:2181,zk3:2181`). The configured session timeout is advisory and may be clamped by the server; `connect` resolves once the session is established.
+
+`tokio::select!` races the watch loop against `ctrl_c()`. Dropping the loop future on interrupt is safe across all client futures, and dropping an unfired `OneshotWatcher` automatically unregisters its watch.
+
+Before returning, `run` terminates the child process and awaits `Client::close` to end the session immediately rather than waiting for server-side timeout expiry. Dropping the final `Client` handle also initiates session closure, but asynchronously in the background.
+
+## Running the Example
+
+With a ZooKeeper server running (see the [Getting Started Guide](/overview/quick-start)), launch the example from the project directory to watch _/config_, write its payload to _config.txt_, and run a shell command:
+
+```bash
+cargo run -- 127.0.0.1:2181 /config config.txt sh -c 'cat config.txt; echo; exec sleep 600'
+```
+
+In another terminal, update _/config_ using `zkCli.sh`:
+
+```bash
+bin/zkCli.sh -server 127.0.0.1:2181 create /config v1
+bin/zkCli.sh -server 127.0.0.1:2181 set /config v2
+bin/zkCli.sh -server 127.0.0.1:2181 delete /config
+```
+
+The client logs each watch event and manages the child process accordingly:
+
+```
+Event NodeCreated on /config
+Starting child
+v1
+Event NodeDataChanged on /config
+Stopping child
+Starting child
+v2
+Event NodeDeleted on /config
+Stopping child
+```
+
+## Complete Source Listing
+
+### Cargo.toml
+
+```toml
+[package]
+name = "executor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+apache-zookeeper = { path = "/path/to/zookeeper/zookeeper-client/zookeeper-client-rust/crates/zk-client" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+```
+
+### src/main.rs
+
+```rust
+//! Example ZooKeeper watch client that manages a child process based on a znode's state.
+//!
+//! Watches the target znode, writes its payload to an output file, and starts, restarts,
+//! or stops the configured command as the znode is created, updated, or deleted. Exits
+//! cleanly on session expiry or Ctrl-C.
+
+use std::fs;
+use std::process::{Child, Command, ExitCode};
+use std::time::Duration;
+
+use apache_zookeeper::{Client, Error, OneshotWatcher, WatchError};
+
+/// Manages the child process lifecycle for the watched znode.
+struct Executor {
+    filename: String,
+    program: String,
+    args: Vec<String>,
+    child: Option<Child>,
+}
+
+impl Executor {
+    /// Terminates and reaps the child process if it is running.
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            println!("Stopping child");
+            // Ignore errors if the child has already exited.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Writes the latest znode payload to disk and restarts the child process.
+    fn restart(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.stop();
+        fs::write(&self.filename, data)?;
+        println!("Starting child");
+        self.child = Some(Command::new(&self.program).args(&self.args).spawn()?);
+        Ok(())
+    }
+}
+
+/// Reads the znode payload (or `None` if absent) and registers an exists watch.
+async fn read(zk: &Client, znode: &str) -> Result<(Option<Vec<u8>>, OneshotWatcher), Error> {
+    let (stat, watcher) = zk.exists_watched(znode).await?;
+    if stat.is_none() {
+        return Ok((None, watcher));
+    }
+    match zk.get_data(znode).await {
+        Ok((data, _stat)) => Ok((Some(data), watcher)),
+        // The znode was deleted between exists and get_data; the registered watch will fire.
+        Err(Error::NoNode) => Ok((None, watcher)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Blocks until the client reconnects, returning `false` if the session reaches a terminal state.
+async fn wait_connected(zk: &Client) -> bool {
+    let mut states = zk.state_watcher();
+    loop {
+        let state = states.current().state;
+        if state.is_connected() {
+            return true;
+        }
+        if state.is_terminal() {
+            return false;
+        }
+        states.changed().await;
+    }
+}
+
+/// Reconciles the child process with the znode until the session ends.
+async fn watch(
+    zk: &Client,
+    znode: &str,
+    exec: &mut Executor,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut prev: Option<Vec<u8>> = None;
+    loop {
+        let (data, watcher) = match read(zk, znode).await {
+            Ok(result) => result,
+            // Wait for automatic reconnection before retrying the read and watch registration.
+            Err(Error::ConnectionLoss) => {
+                if wait_connected(zk).await {
+                    continue;
+                }
+                println!("Session ended: {:?}", zk.state().state);
+                return Ok(());
+            }
+            Err(Error::SessionExpired) => {
+                println!("Session expired");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if data != prev {
+            match &data {
+                Some(bytes) => exec.restart(bytes)?,
+                None => exec.stop(),
+            }
+            prev = data;
+        }
+        match watcher.await {
+            Ok(event) => println!("Event {:?} on {}", event.kind, event.path),
+            Err(WatchError::SessionExpired) => {
+                println!("Session expired");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+async fn run(
+    host_port: &str,
+    znode: &str,
+    mut exec: Executor,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let zk = Client::builder(host_port)
+        .session_timeout(Duration::from_secs(3))
+        .connect()
+        .await?;
+    let result = tokio::select! {
+        result = watch(&zk, znode, &mut exec) => result,
+        _ = tokio::signal::ctrl_c() => {
+            println!("Interrupted");
+            Ok(())
+        }
+    };
+    // Always stop the child and close the session explicitly so the server releases it immediately.
+    exec.stop();
+    zk.close().await?;
+    result
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [host_port, znode, filename, program, program_args @ ..] = args.as_slice() else {
+        eprintln!("USAGE: executor hostPort znode filename program [args ...]");
+        return ExitCode::from(2);
+    };
+    let exec = Executor {
+        filename: filename.clone(),
+        program: program.clone(),
+        args: program_args.to_vec(),
+        child: None,
+    };
+    match run(host_port, znode, exec).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+```

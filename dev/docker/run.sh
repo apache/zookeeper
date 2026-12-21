@@ -56,6 +56,8 @@ echo
 echo 'Welcome to Apache ZooKeeper Development Env'
 echo 'To build, execute'
 echo '  mvn clean install'
+echo 'To also build the native clients and the optional Rust client, execute'
+echo '  mvn clean install -DskipTests -Pfull-build -Prust'
 echo
 bash
 "
