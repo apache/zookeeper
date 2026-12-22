@@ -40,6 +40,7 @@ public:
     explicit CheckedPthreadCreateFailure(int failOnCall):
         pthreadCreateCounter(0),pthreadJoinCounter(0),
         pthreadCondDestroyCounter(0),pthreadMutexDestroyCounter(0),
+        destroyedMutexAccessCounter(0),
         threadCreated(false),failOnCall_(failOnCall){}
 
     int pthread_create(pthread_t *t, const pthread_attr_t *a,
@@ -69,10 +70,23 @@ public:
         return CheckedPthread::pthread_mutex_destroy(m);
     }
 
+    int pthread_mutex_lock(pthread_mutex_t *m) override {
+        if(isDestroyed(m))
+            destroyedMutexAccessCounter++;
+        return CheckedPthread::pthread_mutex_lock(m);
+    }
+
+    int pthread_mutex_unlock(pthread_mutex_t *m) override {
+        if(isDestroyed(m))
+            destroyedMutexAccessCounter++;
+        return CheckedPthread::pthread_mutex_unlock(m);
+    }
+
     int pthreadCreateCounter;
     int pthreadJoinCounter;
     int pthreadCondDestroyCounter;
     int pthreadMutexDestroyCounter;
+    int destroyedMutexAccessCounter;
     pthread_t thread;
     bool threadCreated;
 
@@ -207,6 +221,7 @@ public:
         CPPUNIT_ASSERT_EQUAL(failOnCall,pthreadFailure.pthreadJoinCounter);
         CPPUNIT_ASSERT_EQUAL(3,pthreadFailure.pthreadCondDestroyCounter);
         CPPUNIT_ASSERT_EQUAL(9,pthreadFailure.pthreadMutexDestroyCounter);
+        CPPUNIT_ASSERT_EQUAL(0,pthreadFailure.destroyedMutexAccessCounter);
         if(pthreadFailure.threadCreated)
             CPPUNIT_ASSERT(CheckedPthread::isDestroyed(pthreadFailure.thread));
     }

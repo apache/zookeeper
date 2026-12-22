@@ -290,7 +290,6 @@ int adaptor_init(zhandle_t *zh)
     pthread_cond_init(&zh->completions_to_process.cond,0);
     rc=start_threads(zh);
     if(rc) {
-        adaptor_destroy(zh);
         errno=rc;
         return -1;
     }

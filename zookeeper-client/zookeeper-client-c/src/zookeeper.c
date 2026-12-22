@@ -1480,6 +1480,7 @@ static zhandle_t *zookeeper_init_internal(const char *host, watcher_fn watcher,
 abort:
     errnosave=errno;
     destroy(zh);
+    adaptor_destroy(zh);
     free(zh->fd);
     free(zh);
     errno=errnosave;
