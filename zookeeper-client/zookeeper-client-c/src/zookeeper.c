@@ -1344,6 +1344,9 @@ static zhandle_t *zookeeper_init_internal(const char *host, watcher_fn watcher,
     int errnosave = 0;
     zhandle_t *zh = NULL;
     const char *index_chroot = NULL;
+#ifdef _WIN32
+    int wsa_started = 0;
+#endif
 
     /*
      * Transfer certstr ownership to handle on success (released by destroy()),
@@ -1382,6 +1385,7 @@ static zhandle_t *zookeeper_init_internal(const char *host, watcher_fn watcher,
         LOG_ERROR(LOGCALLBACK(zh), "Error initializing ws2_32.dll");
         goto abort;
     }
+    wsa_started = 1;
 #endif
     LOG_INFO(LOGCALLBACK(zh), "Initiating client connection, host=%s sessionTimeout=%d watcher=%p"
           " sessionId=%#llx sessionPasswd=%s context=%p flags=%d",
@@ -1483,6 +1487,11 @@ abort:
     adaptor_destroy(zh);
     free(zh->fd);
     free(zh);
+#ifdef _WIN32
+    if (wsa_started) {
+        Win32WSACleanup();
+    }
+#endif
     errno=errnosave;
     return 0;
 nomem:
