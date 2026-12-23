@@ -149,7 +149,8 @@ public class SyncRequestProcessor extends ZooKeeperCriticalThread implements Req
 
     private void resetSnapshotStats() {
         randRoll = ThreadLocalRandom.current().nextInt(snapCount / 2);
-        randSize = Math.abs(ThreadLocalRandom.current().nextLong() % (snapSizeInBytes / 2));
+        long halfSnapSize = snapSizeInBytes / 2;
+        randSize = halfSnapSize > 0 ? ThreadLocalRandom.current().nextLong(halfSnapSize) : 0;
     }
 
     @Override
