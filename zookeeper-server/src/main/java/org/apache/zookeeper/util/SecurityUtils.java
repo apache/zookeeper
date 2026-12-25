@@ -21,6 +21,7 @@ package org.apache.zookeeper.util;
 import java.security.Principal;
 import java.security.PrivilegedActionException;
 import java.security.PrivilegedExceptionAction;
+import java.util.Locale;
 import javax.security.auth.Subject;
 import javax.security.auth.callback.CallbackHandler;
 import javax.security.sasl.Sasl;
@@ -297,7 +298,7 @@ public final class SecurityUtils {
     }
 
     private static String replacePattern(String[] components, String hostname) {
-        return components[0] + "/" + hostname.toLowerCase();
+        return components[0] + "/" + hostname.toLowerCase(Locale.ROOT);
     }
 
 }
