@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Properties;
@@ -324,9 +325,9 @@ public class QuorumPeerConfig {
             } else if (key.equals("quorumListenOnAllIPs")) {
                 quorumListenOnAllIPs = parseBoolean(key, value);
             } else if (key.equals("peerType")) {
-                if (value.toLowerCase().equals("observer")) {
+                if (value.toLowerCase(Locale.ROOT).equals("observer")) {
                     peerType = LearnerType.OBSERVER;
-                } else if (value.toLowerCase().equals("participant")) {
+                } else if (value.toLowerCase(Locale.ROOT).equals("participant")) {
                     peerType = LearnerType.PARTICIPANT;
                 } else {
                     throw new ConfigException("Unrecognised peertype: " + value);
