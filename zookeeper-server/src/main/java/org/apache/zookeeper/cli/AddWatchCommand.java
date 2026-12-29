@@ -19,6 +19,7 @@
 package org.apache.zookeeper.cli;
 
 import java.util.Arrays;
+import java.util.Locale;
 import org.apache.commons.cli.CommandLine;
 import org.apache.commons.cli.DefaultParser;
 import org.apache.commons.cli.Options;
@@ -61,7 +62,7 @@ public class AddWatchCommand extends CliCommand {
 
         if (cl.hasOption("m")) {
             try {
-                mode = AddWatchMode.valueOf(cl.getOptionValue("m").toUpperCase());
+                mode = AddWatchMode.valueOf(cl.getOptionValue("m").toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException e) {
                 throw new CliParseException(getUsageStr());
             }
