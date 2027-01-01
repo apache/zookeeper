@@ -20,7 +20,6 @@ package org.apache.zookeeper.server;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.TimeUnit;
@@ -28,7 +27,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.zookeeper.DeleteContainerRequest;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.common.Time;
-import org.apache.zookeeper.data.StatPersisted;
+import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -199,9 +198,9 @@ public class ContainerManager {
             if (node == null) {
                 continue;
             }
-            StatPersisted stat = new StatPersisted();
+            Stat stat = new Stat();
             node.copyRawStat(stat);
-            if (node.getChildren().isEmpty()) {
+            if (stat.getNumChildren() == 0) {
                 /*
                     cversion > 0: keep newly created containers from being deleted
                     before any children have been added. If you were to create the
@@ -225,10 +224,9 @@ public class ContainerManager {
         for (String ttlPath : zkDb.getDataTree().getTtls()) {
             DataNode node = zkDb.getDataTree().getNode(ttlPath);
             if (node != null) {
-                StatPersisted stat = new StatPersisted();
+                Stat stat = new Stat();
                 node.copyRawStat(stat);
-                Set<String> children = node.getChildren();
-                if (children.isEmpty()) {
+                if (stat.getNumChildren() == 0) {
                     if (EphemeralType.get(stat.getEphemeralOwner()) == EphemeralType.TTL) {
                         long ttl = EphemeralType.TTL.getValue(stat.getEphemeralOwner());
                         if ((ttl != 0) && (getElapsed(stat) > ttl)) {
@@ -242,7 +240,7 @@ public class ContainerManager {
     }
 
     // VisibleForTesting
-    protected long getElapsed(StatPersisted stat) {
+    protected long getElapsed(Stat stat) {
         return Time.currentWallTime() - stat.getMtime();
     }
 

@@ -51,7 +51,6 @@ import org.apache.zookeeper.TestableZooKeeper;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
 import org.apache.zookeeper.data.Stat;
-import org.apache.zookeeper.data.StatPersisted;
 import org.apache.zookeeper.proto.ReplyHeader;
 import org.apache.zookeeper.proto.RequestHeader;
 import org.apache.zookeeper.test.ClientBase;
@@ -422,7 +421,7 @@ public class CreateContainerTest extends ClientBase {
             }
 
             @Override
-            protected long getElapsed(StatPersisted stat) {
+            protected long getElapsed(Stat stat) {
                 return elapsed.get();
             }
         };
@@ -447,7 +446,7 @@ public class CreateContainerTest extends ClientBase {
                 super.postDeleteRequest(request);
             }
 
-            @Override protected long getElapsed(StatPersisted stat) {
+            @Override protected long getElapsed(Stat stat) {
                 return 10000;   // some number greater than 0
             }
         };

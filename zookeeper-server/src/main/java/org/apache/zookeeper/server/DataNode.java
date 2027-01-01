@@ -143,32 +143,31 @@ public class DataNode implements Record {
     }
 
     /**
-     * Copies the stat as the server stores it. Unlike {@link #copyStat(Stat)}, which gives the
-     * client's view, it keeps the ephemeral owner of container and TTL nodes and the raw cversion.
+     * Copies the stat as the server stores it, with the data length and the number of children.
+     * Unlike {@link #copyStat(Stat)}, which gives the client's view, it keeps the ephemeral owner
+     * of container and TTL nodes and the raw cversion.
      */
-    public synchronized void copyRawStat(StatPersisted to) {
-        to.copyFrom(stat);
-    }
-
-    public synchronized void copyStat(Stat to) {
+    public synchronized void copyRawStat(Stat to) {
         to.setAversion(stat.getAversion());
         to.setCtime(stat.getCtime());
+        to.setCversion(stat.getCversion());
         to.setCzxid(stat.getCzxid());
         to.setMtime(stat.getMtime());
         to.setMzxid(stat.getMzxid());
         to.setPzxid(stat.getPzxid());
         to.setVersion(stat.getVersion());
-        to.setEphemeralOwner(getClientEphemeralOwner(stat));
+        to.setEphemeralOwner(stat.getEphemeralOwner());
         to.setDataLength(data == null ? 0 : data.length);
-        int numChildren = 0;
-        if (this.children != null) {
-            numChildren = children.size();
-        }
+        to.setNumChildren(children == null ? 0 : children.size());
+    }
+
+    public synchronized void copyStat(Stat to) {
+        copyRawStat(to);
+        to.setEphemeralOwner(getClientEphemeralOwner(stat));
         // when we do the Cversion we need to translate from the count of the creates
         // to the count of the changes (v3 semantics)
         // for every create there is a delete except for the children still present
-        to.setCversion(stat.getCversion() * 2 - numChildren);
-        to.setNumChildren(numChildren);
+        to.setCversion(stat.getCversion() * 2 - to.getNumChildren());
     }
 
     private static long getClientEphemeralOwner(StatPersisted stat) {
