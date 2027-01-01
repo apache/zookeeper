@@ -102,7 +102,7 @@ public class Emulate353TTLTest extends ClientBase {
     private ContainerManager newContainerManager(final AtomicLong fakeElapsed) {
         return new ContainerManager(serverFactory.getZooKeeperServer().getZKDatabase(), serverFactory.getZooKeeperServer().firstProcessor, 1, 100) {
             @Override
-            protected long getElapsed(DataNode node) {
+            protected long getElapsed(Stat stat) {
                 return fakeElapsed.get();
             }
         };

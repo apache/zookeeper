@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.fail;
 import java.util.Set;
+import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.data.StatPersisted;
 import org.junit.jupiter.api.Test;
 
 public class DataNodeTest {
@@ -50,6 +52,23 @@ public class DataNodeTest {
         } catch (UnsupportedOperationException e) {
             // do nothing
         }
+    }
+
+    @Test
+    public void testCopyRawStatKeepsServerFields() {
+        StatPersisted persisted = new StatPersisted(1, 2, 3, 4, 5, 6, 7, EphemeralType.CONTAINER_EPHEMERAL_OWNER, 8);
+        DataNode dataNode = new DataNode(new byte[9], 0L, persisted);
+        dataNode.addChild("c1");
+        dataNode.addChild("c2");
+
+        Stat raw = new Stat();
+        dataNode.copyRawStat(raw);
+        assertEquals(new Stat(1, 2, 3, 4, 5, 6, 7, EphemeralType.CONTAINER_EPHEMERAL_OWNER, 9, 2, 8), raw);
+
+        // the client's view hides the container's owner and translates the cversion
+        Stat client = new Stat();
+        dataNode.copyStat(client);
+        assertEquals(new Stat(1, 2, 3, 4, 5, 6 * 2 - 2, 7, 0, 9, 2, 8), client);
     }
 
     @Test
